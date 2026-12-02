@@ -6,6 +6,7 @@ This repository (`spring-ai-learning`) maintains standalone, snapshot copies of 
 - **Tutorial Snapshot Directories** (in the repository root): Completed tutorials are copied from `orderdesk/` into dedicated, self-contained directories so each tutorial remains runnable at its own stage:
   1. `getting-started-withs-spring-ai-ollama-app/` — Getting started with Spring AI and Ollama.
   2. `spring-ai-chat-api-fluent-guide/` — Spring AI `ChatClient` API: Fluent Chat Guide.
+  3. `spring-ai-prompts-guide/` — Spring AI Prompts: System Prompt, `PromptTemplate`, and Few-Shot.
 
 ## Conventions for Agents
 
