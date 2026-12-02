@@ -23,7 +23,7 @@ import java.util.Map;
 import java.util.Objects;
 
 @RestController
-@RequestMapping(path = "/api/v1")
+@RequestMapping(path = "/api/v1/chats")
 public class ChatController {
 
   private final ChatClient supportClient;
