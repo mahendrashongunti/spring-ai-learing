@@ -10,3 +10,13 @@ spring:
           temperature: 0.2
       retry:
         max-attempts=1:
+
+
+logging:
+  level:
+    org:
+      springframework:
+        ai:
+          chat:
+            client:
+              advisor: DEBUG

@@ -6,8 +6,7 @@ import org.springframework.context.annotation.Configuration;
 
 @Configuration
 public class ChatClientConfig {
-  static final String SUPPORT_RULES =
-      """
+    static final String SUPPORT_RULES = """
       You are OrderDesk, the support assistant of an online store.
       Answer in at most three sentences.
       Delivery: Pune, Mumbai and Delhi in 2 days; every other city in India in 5 days.
@@ -17,15 +16,14 @@ public class ChatClientConfig {
       when the shipping is not free let them know that above INR 499 is free
       """;
 
-  @Bean
-  ChatClient supportClient(ChatClient.Builder builder) {
-    return builder.defaultSystem(SUPPORT_RULES).build();
-  }
+    @Bean
+    ChatClient supportClient(ChatClient.Builder builder) {
+        return builder.defaultSystem(SUPPORT_RULES).build();
+    }
 
-  @Bean
-  ChatClient summaryClient(ChatClient.Builder builder) {
-    return builder
-        .defaultSystem("Summarize the customer's message in one line of at most 15 words.")
-        .build();
-  }
+    @Bean
+    ChatClient summaryClient(ChatClient.Builder builder) {
+        return builder.defaultSystem("Summarize the customer's message in one line of at most 15 words.")
+                .build();
+    }
 }
