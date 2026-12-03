@@ -7,9 +7,23 @@ This repository (`spring-ai-learning`) maintains standalone, snapshot copies of 
   1. `getting-started-withs-spring-ai-ollama-app/` — Getting started with Spring AI and Ollama.
   2. `spring-ai-chat-api-fluent-guide/` — Spring AI `ChatClient` API: Fluent Chat Guide.
   3. `spring-ai-prompts-guide/` — Spring AI Prompts: System Prompt, `PromptTemplate`, and Few-Shot.
+  4. `spring-ai-structured-output-guide/` — Spring AI Structured Output: Records, Lists, Maps & Native JSON.
+
+## Tutorial Session Lifecycle (For All AI Agents)
+
+1. **Session Start** (when the user starts a new session on `<topic>`):
+   - Create/checkout a feature branch from `main` named `feature/<topic_slug>`.
+   - Create an empty `orderdesk/readmeCopy.md` as the active session draft & Q&A tracker (leaving `orderdesk/readme.md` intact until session completion).
+   - Do **not** write the tutorial code proactively—wait for the user to code and ask questions.
+2. **During Session** (when the user asks questions or shares notes):
+   - Answer in chat **and** append the Q&A (question + concise takeaway/snippet) to `orderdesk/readmeCopy.md`.
+3. **Session Completion** (when the user says *"completed session"* or *"create snapshot"*):
+   - Inspect all code/resources in `orderdesk/` plus `orderdesk/readmeCopy.md` and any tutorial URLs provided.
+   - Finalize `orderdesk/readmeCopy.md` into a polished tutorial guide, then **move** `orderdesk/readmeCopy.md` → `orderdesk/readme.md` (never leave `readmeCopy.md` in `orderdesk/` or any snapshot).
+   - Copy `orderdesk/` (excluding `.idea/`, `target/`, `HELP.md`) into `../<topic-slug>/`, verify both compile (`./mvnw test-compile`), and update `../readme.md`, `../AGENTS.md`, and `orderdesk/AGENTS.md`.
 
 ## Conventions for Agents
 
-- **Do not create duplicate README files** (such as `readmeCopy.md` or `readmecopy.md`). Always update the existing `readme.md` directly.
+- **No leftover `readmeCopy.md` in snapshots or `main`**: `orderdesk/readmeCopy.md` is strictly a temporary in-session draft file; always move it to `orderdesk/readme.md` upon completion.
 - **Keep root `readme.md` in sync**: When a new tutorial snapshot directory is created from `orderdesk/`, add its link under `## Tutorials` in the root `readme.md`.
 - **Cross-references**: Tutorial READMEs inside snapshot directories should link to sibling snapshot directories (e.g., `../getting-started-withs-spring-ai-ollama-app/readme.md`) for prerequisite setup rather than stale local files.
