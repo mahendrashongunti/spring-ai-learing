@@ -1,310 +1,329 @@
-# Spring AI Streaming Responses with Server-Sent Events (`OrderDesk`)
+# Spring AI Chat Memory: Keep Conversation History (`OrderDesk`)
 
-- **Tutorial Reference:** [HowToDoInJava — Spring AI Streaming Responses with Server-Sent Events](https://howtodoinjava.com/spring-ai/spring-ai-streaming-sse/)
+- **Tutorial Reference:** [HowToDoInJava — Spring AI Chat Memory: Keep Conversation History](https://howtodoinjava.com/spring-ai/spring-ai-chat-memory/)
+- **Official Spring AI 2.1.0 Docs:** [Chat Memory](https://docs.spring.io/spring-ai/reference/api/chat-memory.html) · [Session Memory (2.1.0+ Replacement)](https://docs.spring.io/spring-ai/reference/api/session.html)
 - **Prerequisites & Earlier Sessions:**
   - Base setup (Maven, Ollama `qwen2.5:3b`, `application.yaml`, Swagger UI): [`getting-started-withs-spring-ai-ollama-app/readme.md`](../getting-started-withs-spring-ai-ollama-app/readme.md)
   - `ChatClient` fluent API (`supportClient`, `summaryClient`, `.entity()`, `.chatResponse()`): [`spring-ai-chat-api-fluent-guide/readme.md`](../spring-ai-chat-api-fluent-guide/readme.md)
   - System prompts, `.st` templates, and few-shot evaluation: [`spring-ai-prompts-guide/readme.md`](../spring-ai-prompts-guide/readme.md)
   - Structured output (`BeanOutputConverter`, records, lists, maps, native JSON): [`spring-ai-structured-output-guide/readme.md`](../spring-ai-structured-output-guide/readme.md)
+  - Streaming responses with Server-Sent Events: [`spring-ai-streaming-sse-guide/readme.md`](../spring-ai-streaming-sse-guide/readme.md)
 
 ---
 
-## 1. Complete Responses vs. Streaming Responses
+## 1. Why Follow-Up Questions Need Conversation Context
 
-When an LLM generates a multi-sentence answer locally (for example, `qwen2.5:3b` on CPU), waiting for the entire reply can take 10–25 seconds:
+LLMs are stateless between HTTP calls. If a customer says *"Hi, I am Priya. My order number is ORD-1042"* and then sends a follow-up *"What is my order number?"* to a stateless endpoint (such as [`GET /api/v1/memory/chat/{customer_id}`](src/main/java/com/maahi/com/orderdesk/controller/MemoryChatController.java#L30-L41)), the second prompt contains none of the previous exchange—so the model cannot recall `ORD-1042`.
 
-- **Blocking (`.call().content()`):** Waits until the model generates the very last token, then returns the full `String`.
-- **Streaming (`.stream().content()`):** Immediately returns a reactive `Flux<String>` that emits small chunks (tokens, word pieces, spaces, or fragments) as soon as the model generates them.
+**Chat Memory** solves this by:
+1. Loading prior messages for a given conversation ID before calling the model (`before` advisor hook).
+2. Sending `[system rules] + [conversation history] + [new user message]` to the LLM.
+3. Saving the new user message and assistant reply after the call completes (`after` advisor hook).
 
 ```text
-Blocking (.call().content())
-  Request ──────────────────────────[wait ~19.5 s]──────────────────────────► Complete String (528 B)
-
-Streaming (.stream().content())
-  Request ──[0.2 s]──► "Our" ─► " delivery" ─► " charges" ─► ... ─► [22.8 s] ► Stream Complete
+POST /api/v1/memory/chat/priya ("What is my order number?")
+   │
+   ▼
+MessageChatMemoryAdvisor (param: ChatMemory.CONVERSATION_ID = "priya")
+   ├─► 1. Reads last N messages for "priya" from ChatMemory (HSQLDB)
+   ├─► 2. Prepends history + calls Ollama (qwen2.5:3b) via supportClient
+   └─► 3. Appends new USER + ASSISTANT messages back to SPRING_AI_CHAT_MEMORY
 ```
-
-> **Key insight:** Streaming dramatically improves **time-to-first-content** (perceived responsiveness), even though total generation time may be the same or slightly longer. Also, chunks do **not** align to word boundaries—for example, `"INR 49"` can arrive across fragments like `" IN"`, `"R"`, `" "`, `"4"`, `"9"`.
 
 ---
 
-## 2. How Server-Sent Events (SSE) Carry the Stream
+## 2. Core Spring AI Chat Memory Building Blocks
 
-**Server-Sent Events (SSE)** push a stream of text events over a single long-lived HTTP response with `Content-Type: text/event-stream`:
+| Component | Role in `OrderDesk` |
+| --- | --- |
+| `ChatMemory` | High-level contract (`add`, `get`, `clear`) scoped by conversation ID |
+| `MessageWindowChatMemory` | Evicts older messages once a conversation exceeds `maxMessages` (default `20`; configured to `10` in `OrderDesk`) |
+| `ChatMemoryRepository` | Storage SPI: `InMemoryChatMemoryRepository` (default, lost on restart) vs. `JdbcChatMemoryRepository` (persistent SQL table `SPRING_AI_CHAT_MEMORY`) |
+| `MessageChatMemoryAdvisor` | `ChatClient` advisor that automatically loads history before each call and persists each exchange |
+| `ChatMemory.CONVERSATION_ID` | Advisor context key (`"chat_memory_conversation_id"`) isolating one customer's history from another's |
 
-```text
-data:Our
-
-data: delivery
-
-data: charges
-
-```
-
-- Each event starts with `data:` and ends with a blank line (`\n\n`).
-- SSE is **one-way** (server → client), which fits chat replies where the client sends the prompt once and reads tokens back.
-- **No WebFlux dependency required:** `spring-boot-starter-webmvc` already knows how to subscribe to a `Flux` returned from a controller when `produces = MediaType.TEXT_EVENT_STREAM_VALUE` (`"text/event-stream"`), and Project Reactor (`Flux`) is pulled in transitively by Spring AI.
+> **Spring AI `2.1.0` Deprecation Notice:** `ChatMemory`, `MessageWindowChatMemory`, `JdbcChatMemoryRepository`, and `MessageChatMemoryAdvisor` are marked `@Deprecated(forRemoval = true)` in Spring AI `2.1.0` (slated for removal in `3.0.0`) in favor of **Session Memory** (`SessionService` + `SessionAdvisors`). See [Section 6](#6-session-notes--qa-chatmemory-deprecation-in-spring-ai-210) for the full migration mapping.
 
 ---
 
-## 3. Streaming Endpoints in `StreamSSEController` (`/api/v1/sse`)
+## 3. Dependencies & JDBC Configuration
 
-In [`StreamSSEController`](src/main/java/com/maahi/com/orderdesk/controller/StreamSSEController.java), we inject `supportClient` (configured in [`ChatClientConfig`](src/main/java/com/maahi/com/orderdesk/ai/chat/ChatClientConfig.java)) using `@Qualifier("supportClient")` and expose three SSE endpoints under `/api/v1/sse`:
+### 3.1 Maven Dependencies (`pom.xml`)
+
+In [`pom.xml`](pom.xml#L48-L56), we add the Spring AI JDBC Chat Memory starter alongside HSQLDB (for local file-backed persistence without running an external DB server):
+
+```xml
+<dependency>
+    <groupId>org.springframework.ai</groupId>
+    <artifactId>spring-ai-starter-model-chat-memory-repository-jdbc</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.hsqldb</groupId>
+    <artifactId>hsqldb</artifactId>
+    <scope>runtime</scope>
+</dependency>
+```
+
+- `spring-ai-starter-model-chat-memory-repository-jdbc` auto-configures `JdbcChatMemoryRepository` and brings `spring-boot-starter-jdbc` + HikariCP.
+- `org.hsqldb:hsqldb` provides an embedded file-backed SQL database driver.
+
+### 3.2 Application Properties (`application.yaml`)
+
+In [`application.yaml`](src/main/resources/application.yaml#L11-L29):
+
+```yaml
+spring:
+  ai:
+    chat:
+      memory:
+        repository:
+          jdbc:
+            initialize-schema: always
+      retry:
+        max-attempts: 1
+  datasource:
+    url: jdbc:hsqldb:file:./data/orderdesk
+
+logging:
+  level:
+    org:
+      springframework:
+        ai:
+          chat:
+            client:
+              advisor: DEBUG
+```
+
+- `jdbc:hsqldb:file:./data/orderdesk` persists the database under `./data/` so messages survive application restarts.
+- `initialize-schema: always` ensures `SPRING_AI_CHAT_MEMORY` is created automatically even for file-based HSQLDB (since Spring Boot's default `embedded` mode only initializes in-memory URLs).
+- `logging.level.org.springframework.ai.chat.client.advisor: DEBUG` lets you inspect advisor execution in the console.
+
+---
+
+## 4. Configuration & Controller Implementation
+
+### 4.1 Customizing the Window Size (`ChatMemoryConfig`)
+
+By default, Spring AI auto-configures a `MessageWindowChatMemory` with `maxMessages = 20`. Defining our own `ChatMemory` bean in [`ChatMemoryConfig`](src/main/java/com/maahi/com/orderdesk/ai/chat/ChatMemoryConfig.java) overrides the default and shrinks the window to the **last 10 messages** (5 user/assistant turns) backed by `JdbcChatMemoryRepository`:
 
 ```java
-package com.maahi.com.orderdesk.controller;
+package com.maahi.com.orderdesk.ai.chat;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.beans.factory.annotation.Qualifier;
-import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.*;
-import reactor.core.publisher.Flux;
+import org.springframework.ai.chat.memory.ChatMemory;
+import org.springframework.ai.chat.memory.MessageWindowChatMemory;
+import org.springframework.ai.chat.memory.repository.jdbc.JdbcChatMemoryRepository;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 
-import java.util.Map;
-
-@RestController
-@RequestMapping("/api/v1/sse")
-public class StreamSSEController {
-    private final ChatClient supportClient;
-    private final Logger log = LoggerFactory.getLogger(this.getClass());
-
-    public StreamSSEController(@Qualifier("supportClient") ChatClient supportClient) {
-        this.supportClient = supportClient;
-    }
-
-    @GetMapping(path = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    ResponseEntity<Flux<String>> see(@RequestParam("q") String question) {
-        Flux<String> response = supportClient.prompt().user(question).stream().content();
-        return ResponseEntity.ok().body(response);
-    }
-
-    // Each piece wrapped in JSON, so the browser keeps its leading space easier to handle
-    @GetMapping(path = "/strearm-json", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    ResponseEntity<Flux<Map<String, String>>> streamJson(@RequestParam("q") String question) {
-
-        Flux<Map<String, String>> response = supportClient.prompt().user(question).stream()
-                .content()
-                .map(output -> Map.of("text", output))
-                .doOnCancel(() -> log.info(" the task was canceled as the client disconnected"));
-        return ResponseEntity.ok().body(response);
-    }
-
-    @PostMapping(path = "/stream-long-json", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    ResponseEntity<Flux<Map<String, String>>> streamLongJson(@RequestBody() String text) {
-        return streamJson(text);
+@Configuration
+public class ChatMemoryConfig {
+    @Bean
+    ChatMemory chatMemory(JdbcChatMemoryRepository repository) {
+        return MessageWindowChatMemory.builder()
+                .chatMemoryRepository(repository)
+                .maxMessages(10)
+                .build();
     }
 }
 ```
 
-### 3.1 Plain-Text SSE Stream (`/api/v1/sse/stream`)
+### 4.2 REST Endpoints (`MemoryChatController`)
 
-Calls `supportClient.prompt().user(question).stream().content()` and returns `Flux<String>` with `produces = MediaType.TEXT_EVENT_STREAM_VALUE`. Spring MVC subscribes to the `Flux` and flushes each fragment as an SSE `data:` line until the model finishes, errors, times out, or the client disconnects.
-
-**Test with `curl -N` (`--no-buffer` disables terminal buffering):**
-
-```bash
-curl -N "http://localhost:8080/api/v1/sse/stream?q=Explain%20your%20delivery%20charges%20in%20two%20sentences."
-```
-
-**Sample Raw SSE Output:**
-
-```text
-data:Our
-
-data: delivery
-
-data: charges
-
-data: are
-
-data: IN
-
-data:R
-
-data: 
-
-data:4
-
-data:9
-...
-```
-
-### 3.2 Preserving Leading Spaces with JSON Events (`/api/v1/sse/strearm-json`)
-
-*(Note: the route path in [`StreamSSEController`](src/main/java/com/maahi/com/orderdesk/controller/StreamSSEController.java#L31) is `/api/v1/sse/strearm-json`.)*
-
-When browsers parse plain-text SSE with `EventSource`, the SSE specification strips **one optional leading space** immediately after `data:`. Because LLM tokenizers frequently emit words with a leading space (`" delivery"`), browsers lose the spaces and glue words together:
-
-```text
-OurdeliverychargesarestructuredsuchthattheyarefreeforordersaboveINR499...
-```
-
-Wrapping each chunk in JSON (`.map(output -> Map.of("text", output))`) protects the leading space inside a JSON string (`{"text":" delivery"}`). Spring MVC serializes each `Map` via Jackson before writing the SSE frame:
-
-```bash
-curl -N "http://localhost:8080/api/v1/sse/strearm-json?q=Explain%20your%20delivery%20charges%20in%20two%20sentences."
-```
-
-**Sample Raw SSE JSON Output:**
-
-```text
-data:{"text":"Our"}
-
-data:{"text":" delivery"}
-
-data:{"text":" charges"}
-```
-
-### 3.3 Streaming Long Prompts via `POST` (`/api/v1/sse/stream-long-json`)
-
-Browser `EventSource` only supports `GET` requests, which limits prompt length to URL query-string limits. Adding a `@PostMapping` that accepts `@RequestBody String text` lets clients send long complaints, pasted order histories, or multi-paragraph context in the HTTP request body and still receive the exact same JSON SSE stream:
-
-```bash
-curl -N -X POST "http://localhost:8080/api/v1/sse/stream-long-json" \
-  -H "Content-Type: text/plain" \
-  --data "I bought a kettle on 2 October, order ORD-1042. It arrived with a cracked lid and the box was wet. Explain your delivery charges in two sentences."
-```
-
-> **Note on hallucinated policies:** Just like blocking calls, streaming only changes **how tokens are delivered**, not **what the model knows**. Since `SUPPORT_RULES` in [`ChatClientConfig`](src/main/java/com/maahi/com/orderdesk/ai/chat/ChatClientConfig.java) defines delivery rules (and not return windows), asking about return policies will cause `qwen2.5:3b` to invent a policy unless you supply it in the prompt or via RAG/tools.
-
----
-
-## 4. Consuming the Stream in a Browser (`EventSource` vs. `fetch()`)
-
-To render live tokens on an HTML page (such as a static `src/main/resources/static/chat.html`), there are two browser patterns:
-
-1. **`EventSource` (for `GET` endpoints):**
-   ```javascript
-   // JSON stream preserves leading spaces
-   const source = new EventSource("/api/v1/sse/strearm-json?q=" + encodeURIComponent(question));
-   source.onmessage = (event) => {
-     answerEl.textContent += JSON.parse(event.data).text;
-   };
-   source.onerror = () => source.close(); // Prevent auto-reconnect after stream ends!
-   ```
-   - **Important:** When the server finishes and closes the SSE response, `EventSource` fires `onerror` and **automatically reconnects** a few seconds later—which would re-send the user's question to the LLM! Always call `source.close()` inside `onerror`.
-
-2. **`fetch()` + `ReadableStream` (for `POST` endpoints):**
-   ```javascript
-   const response = await fetch("/api/v1/sse/stream-long-json", {
-     method: "POST",
-     headers: { "Content-Type": "text/plain" },
-     body: text
-   });
-   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-   let buffer = "";
-   while (true) {
-     const { value, done } = await reader.read();
-     if (done) break;
-     buffer += value;
-     const events = buffer.split("\n\n");
-     buffer = events.pop(); // Keep any partial event frame for the next chunk
-     for (const event of events) {
-       if (event.startsWith("data:")) {
-         answerEl.textContent += JSON.parse(event.slice(5)).text;
-       }
-     }
-   }
-   ```
-   - TCP/stream reads do not align with `\n\n` SSE event boundaries, so keep the trailing partial frame in `buffer` until the next `reader.read()`.
-   - Unlike `EventSource`, `fetch()` does not auto-reconnect when `done` is `true`.
-
----
-
-## 5. Handling Client Disconnects (`doOnCancel`)
-
-If a user closes the browser tab or starts a new query mid-stream, the underlying HTTP connection closes. When Spring MVC attempts to write the next chunk, it detects the closed socket and **cancels** the `Flux`, which stops Spring AI from reading further tokens from Ollama.
-
-In [`StreamSSEController.streamJson`](src/main/java/com/maahi/com/orderdesk/controller/StreamSSEController.java#L37), `.doOnCancel(...)` hooks into that cancellation event:
+In [`MemoryChatController`](src/main/java/com/maahi/com/orderdesk/controller/MemoryChatController.java), we inject `supportClient` (configured in [`ChatClientConfig`](src/main/java/com/maahi/com/orderdesk/ai/chat/ChatClientConfig.java))—without attaching memory to its `defaultAdvisors()` so stateless endpoints like `/api/v1/chat` continue to work without a conversation ID—and build a reusable `MessageChatMemoryAdvisor`:
 
 ```java
-.doOnCancel(() -> log.info(" the task was canceled as the client disconnected"));
+@RestController
+@RequestMapping("/api/v1/memory")
+@SuppressWarnings("deprecation")
+public class MemoryChatController {
+    private final ChatClient supportClient;
+    private final ChatMemory chatMemory;
+    private final MessageChatMemoryAdvisor chatMemoryAdvisor;
+
+    public MemoryChatController(@Qualifier("supportClient") ChatClient supportClient, ChatMemory chatMemory) {
+        this.supportClient = supportClient;
+        this.chatMemory = chatMemory;
+        this.chatMemoryAdvisor = MessageChatMemoryAdvisor.builder(chatMemory).build();
+    }
+
+    // Stateless baseline: does not attach chatMemoryAdvisor
+    @GetMapping("/chat/{customer_id}")
+    public ResponseEntity<String> chatNoMemory(
+            @PathVariable("customer_id") String customer_id, @RequestParam("q") String question) {
+        String response = supportClient
+                .prompt()
+                .user(spec -> spec.text("Question : {question} , customer_id : {customer_id}")
+                        .param("question", question)
+                        .param("customer_id", customer_id))
+                .call()
+                .content();
+        return ResponseEntity.ok().body(response);
+    }
+
+    // Stateful chat: scopes memory per customer_id using ChatMemory.CONVERSATION_ID
+    @PostMapping("/chat/{customer_id}")
+    public ResponseEntity<String> chatWithInMemory(
+            @PathVariable("customer_id") String customer_id, @RequestBody() String question) {
+        String response = supportClient
+                .prompt()
+                .user(spec -> spec.text("Question : {question} , customer_id : {customer_id}")
+                        .param("question", question)
+                        .param("customer_id", customer_id))
+                .advisors(advisorSpec ->
+                        advisorSpec.advisors(chatMemoryAdvisor).param(ChatMemory.CONVERSATION_ID, customer_id))
+                .call()
+                .content();
+        return ResponseEntity.ok().body(response);
+    }
+
+    // Inspect retained messages for a customer
+    @GetMapping("/chat/history/{customer_id}")
+    public ResponseEntity<List<String>> getChatHistory(@PathVariable("customer_id") String customer_id) {
+        List<String> listOfConversations = chatMemory.get(customer_id).stream()
+                .map(m -> m.getMessageType() + ": " + m.getText())
+                .toList();
+        return ResponseEntity.ok().body(listOfConversations);
+    }
+
+    // Check token usage for a request
+    @GetMapping("/ask-with-usage")
+    Map<String, Object> askWithUsage(@RequestParam String question) {
+        ChatResponse response = supportClient.prompt().user(question).call().chatResponse();
+        Usage usage = response.getMetadata().getUsage();
+        return Map.of(
+                "answer", response.getResult().getOutput().getText(),
+                "promptTokens", usage.getPromptTokens(),
+                "completionTokens", usage.getCompletionTokens());
+    }
+}
 ```
 
-**Test cancellation with `curl --max-time 2`:**
+---
+
+## 5. Testing with `curl` & Swagger UI
+
+Start Ollama (`ollama run qwen2.5:3b`) and run `orderdesk` (`./mvnw spring-boot:run`), then open Swagger UI at `http://localhost:8080/swagger-ui/index.html` or run the following `curl` checks:
+
+### 5.1 Verify Stateless vs. Stateful Memory (`priya`)
 
 ```bash
-curl -N --max-time 2 "http://localhost:8080/api/v1/sse/strearm-json?q=Explain%20your%20delivery%20charges%20in%20two%20sentences."
+# 1. Stateless baseline (GET without memory advisor)
+curl -G "http://localhost:8080/api/v1/memory/chat/priya" \
+  --data-urlencode "q=Hi, I am Priya. My order number is ORD-1042."
+curl -G "http://localhost:8080/api/v1/memory/chat/priya" \
+  --data-urlencode "q=What is my order number?"
+# -> Second call has no prior context.
+
+# 2. Stateful memory (POST with MessageChatMemoryAdvisor + CONVERSATION_ID)
+curl -X POST "http://localhost:8080/api/v1/memory/chat/priya" \
+  -H "Content-Type: text/plain" \
+  -d "Hi, I am Priya. My order number is ORD-1042."
+
+curl -X POST "http://localhost:8080/api/v1/memory/chat/priya" \
+  -H "Content-Type: text/plain" \
+  -d "What is my order number?"
+# -> Model recalls ORD-1042 from Priya's conversation history.
 ```
 
-After 2 seconds, `curl` aborts the connection and Spring Boot logs:
+### 5.2 Verify Conversation Isolation (`rahul`) & Persistence Across Restarts
 
-```text
-INFO ... c.m.c.o.controller.StreamSSEController :  the task was canceled as the client disconnected
+```bash
+# Rahul has a separate conversation ID and cannot see Priya's order number
+curl -X POST "http://localhost:8080/api/v1/memory/chat/rahul" \
+  -H "Content-Type: text/plain" \
+  -d "What is my order number?"
+
+# Inspect stored history for Priya
+curl "http://localhost:8080/api/v1/memory/chat/history/priya"
 ```
 
-Use `doOnCancel()` to clean up timers, metrics, or mark partial answers as aborted.
+Stop and restart the Spring Boot app, then ask Priya's follow-up again—`MessageChatMemoryAdvisor` loads `ORD-1042` directly from `SPRING_AI_CHAT_MEMORY` in `./data/orderdesk`.
+
+### 5.3 Verify the 10-Message Sliding Window (`anita`)
+
+```bash
+for i in 1 2 3 4 5 6; do
+  curl -X POST "http://localhost:8080/api/v1/memory/chat/anita" \
+    -H "Content-Type: text/plain" \
+    -d "Note number $i: please remember the code A$i."
+done
+
+# 6 turns = 12 messages; maxMessages(10) retains only notes 2..6 (10 messages)
+curl "http://localhost:8080/api/v1/memory/chat/history/anita"
+
+curl -X POST "http://localhost:8080/api/v1/memory/chat/anita" \
+  -H "Content-Type: text/plain" \
+  -d "What was the code in note number 1?"
+```
+
+### 5.4 Inspect Token Usage
+
+```bash
+curl -G "http://localhost:8080/api/v1/memory/ask-with-usage" \
+  --data-urlencode "question=What are your delivery charges?"
+```
 
 ---
 
-## 6. Production Considerations (Proxies & Timeouts)
+## 6. Session Notes & Q&A: `ChatMemory` Deprecation in Spring AI `2.1.0`
 
-1. **Reverse Proxy Buffering (e.g., nginx):**
-   Proxies and gzip compression often buffer the entire HTTP response before forwarding it, erasing the live-streaming experience. For streaming paths, disable buffering and compression in the proxy:
-   ```nginx
-   location /api/v1/sse/ {
-       proxy_pass http://localhost:8080;
-       proxy_buffering off;
-       gzip off;
-   }
-   ```
-   *(Spring Boot does not gzip `text/event-stream` by default—avoid adding it to `server.compression.mime-types`.)*
+### Q: `ChatMemory` (and `MessageWindowChatMemory`, `JdbcChatMemoryRepository`, `MessageChatMemoryAdvisor`) are marked `@Deprecated(forRemoval = true)` in Spring AI `2.1.0`. What replaces them?
 
-2. **Async Request Timeouts:**
-   Spring MVC executes `Flux` responses as Servlet async requests. Tomcat's default async timeout is **30 seconds**. If long LLM streams can exceed 30 seconds, raise `spring.mvc.async.request-timeout` in `application.yaml`.
+In **Spring AI 2.1.0**, the legacy `ChatMemory` API is deprecated and scheduled for removal in **Spring AI 3.0.0**. Its official replacement is **Session Memory** ([Session Memory docs](https://docs.spring.io/spring-ai/reference/api/session.html), [Chat Memory migration guide](https://docs.spring.io/spring-ai/reference/api/chat-memory.html#chat-memory-migration)).
 
-3. **Streaming Structured Output (`entity()`):**
-   Spring AI does **not** stream typed Java records via `.entity(...)` directly because Jackson cannot parse a half-written JSON object mid-stream. Use `.stream().content()` for human-readable prose and `.call().entity(...)` for structured Java objects.
+Instead of storing a flat mutable list of messages per conversation ID, Session Memory records an **append-only log of `SessionEvent` items** and builds the prompt from a **turn-aware active view** (so compaction/windowing never splits a tool call from its result).
 
----
+#### Old (`ChatMemory`) vs. New (`Session Memory`) Mapping
 
-## 7. Common Traps & Session Q&As
+| Legacy `ChatMemory` API (Deprecated in `2.1.0`) | Replacement in **Session Memory** (`2.1.0+`) |
+| --- | --- |
+| `ChatMemory` (`get(id)`, `add(id, msgs)`, `clear(id)`) | `SessionService` (`getActiveMessages(id)`, `appendMessage(id, msg)`, `delete(id)`, `findOrCreate(id)`) |
+| `MessageChatMemoryAdvisor.builder(chatMemory)` | `SessionAdvisors.builder(sessionService)` (from `spring-ai-session-advisor`, wiring `SessionTurnAdvisor` + `SessionMemoryAdvisor`) |
+| `ChatMemory.CONVERSATION_ID` | `SessionAdvisors.session(id)` or `SessionMemoryAdvisor.SESSION_ID_CONTEXT_KEY` / `MemoryAdvisor.CONVERSATION_ID` (same `"chat_memory_conversation_id"` key; omitting it throws `IllegalStateException`) |
+| `MessageWindowChatMemory.builder().maxMessages(10)` | `EventFilter.lastN(...)` on `SessionMemoryAdvisor`, or compaction on `SessionAdvisors`: `.compaction(new TurnCountTrigger(20), WindowCompactionStrategy.builder().lastTurns(10).build())` |
+| `ChatMemoryRepository` / `InMemoryChatMemoryRepository` | `SessionRepository` / `InMemorySessionRepository` |
+| `JdbcChatMemoryRepository` (`spring-ai-starter-model-chat-memory-repository-jdbc`) | `JdbcSessionRepository` (`spring-ai-starter-model-session-jdbc`) with `spring.ai.session.repository.jdbc.initialize-schema=always` |
 
-### 7.1 Trap: Using `headers = TEXT_EVENT_STREAM_VALUE` Instead of `produces = TEXT_EVENT_STREAM_VALUE`
-> **Session Discovery:** Using `@GetMapping(path = "/stream", headers = MediaType.TEXT_EVENT_STREAM_VALUE)` caused `curl -X GET ... -H 'accept: */*'` (and Swagger UI) to fail.
+#### Quick Code Comparison
 
-- **`headers = "text/event-stream"`** tells Spring MVC: *"Only match requests that contain a custom HTTP **request header** literally named `text/event-stream`."* A normal `Accept: */*` or `Accept: text/event-stream` header will **not** match, returning **404 Not Found**.
-- **`produces = MediaType.TEXT_EVENT_STREAM_VALUE`** is the required attribute: it matches `*/*` or `text/event-stream`, sets the **response** `Content-Type: text/event-stream`, and instructs Spring MVC to flush each `Flux` item as an SSE `data:` frame.
+```java
+// Replacement (Session Memory in 2.1.0+)
+ChatClient client = ChatClient.builder(chatModel)
+        .defaultAdvisors(SessionAdvisors.builder(sessionService)
+                .compaction(new TurnCountTrigger(20),
+                        WindowCompactionStrategy.builder().lastTurns(10).build())
+                .build())
+        .build();
 
-### 7.2 Trap: Missing Space After `:` in `application.yaml`
-In [`application.yaml`](src/main/resources/application.yaml#L12), writing `max-attempts:1` without a space makes YAML treat it as a plain scalar string instead of a key-value pair. Always leave a space after the colon: `max-attempts: 1`.
+String reply = client.prompt()
+        .user(question)
+        .advisors(SessionAdvisors.session(customerId))
+        .call()
+        .content();
+```
 
-### 7.3 Trap: Testing SSE Without `curl -N` or via Swagger UI
-- Without `-N` (`--no-buffer`), `curl` buffers output in memory until chunks grow or the stream finishes.
-- Swagger UI also buffers the entire response body before rendering it. Use `curl -N` or a browser (`EventSource` / `fetch()`) to observe chunks arrive live.
-
-### 7.4 Q&A: `@RestController()` vs `@RestController` — Is There Any Difference?
-**No functional difference.** In Java, empty `()` on an annotation is optional when no attributes are passed—`@RestController` and `@RestController()` compile to identical bytecode.
-- Its only optional attribute (`value`) sets the **Spring bean name**, not the HTTP URL path:
-  ```java
-  @RestController("customControllerBean") // sets bean name, NOT URL path
-  @RequestMapping("/api/v1/sse")          // sets base HTTP URL path
-  ```
-- **Convention:** Omit empty parentheses (`@RestController`).
+#### Important JDBC & Database Caveats (`OrderDesk` uses HSQLDB)
+1. **Supported JDBC Dialects in `2.1.0`:** `JdbcSessionRepository` supports **PostgreSQL, MySQL, MariaDB, Microsoft SQL Server, and H2** out of the box.
+2. **HSQLDB has no built-in Session dialect yet in `2.1.0`:** HSQLDB, Oracle, and SQLite dialects (plus Redis/MongoDB/Cassandra/Neo4j stores) do not have Session counterparts yet (planned before `3.0.0`). Migrating `OrderDesk` to `spring-ai-starter-model-session-jdbc` requires switching `hsqldb` to **H2** (`jdbc:h2:file:./data/orderdesk`) or PostgreSQL, or implementing a custom `JdbcSessionRepositoryDialect`.
+3. **Separate Tables:** `SPRING_AI_CHAT_MEMORY` and Session Memory's tables (`AI_SESSION`, `AI_SESSION_INDEX`, `AI_SESSION_EVENT`) do not share schemas or migrate existing rows automatically.
 
 ---
 
-## 8. FAQs & Key Takeaways
+## 7. Common Traps & Best Practices
 
-### 8.1 Do I need Spring WebFlux to stream from Spring AI?
-No. Spring MVC (`spring-boot-starter-webmvc`) streams any returned `Flux<T>` as SSE when `produces = MediaType.TEXT_EVENT_STREAM_VALUE` is set, and Reactor is already included with Spring AI.
+1. **Missing `ChatMemory.CONVERSATION_ID`:** Attaching `MessageChatMemoryAdvisor` without `.param(ChatMemory.CONVERSATION_ID, ...)` throws `IllegalArgumentException: conversationId cannot be null`. Keep `supportClient` memory-free by default and attach the advisor per request only on memory-enabled routes.
+2. **Authorizing Conversation IDs:** Reading `customer_id` directly from `/api/v1/memory/chat/{customer_id}` is fine for local demos, **never** in production. Always derive or verify conversation ownership on the server (e.g., from Spring Security's `Principal`).
+3. **Avoid `$` in Prompt Templates (`{placeholder}` vs `${placeholder}`):** Spring AI `PromptTemplate` / `StringTemplate` uses `{placeholder}`, not `${placeholder}`. Writing `"Question : ${question}"` renders a literal `$` before the question value—always use `"{question}"`.
+4. **JDBC Tool-Call Limitation (Legacy `JdbcChatMemoryRepository`):** `JdbcChatMemoryRepository` drops tool-call request and tool-response messages when persisting history. (`JdbcSessionRepository` in Session Memory preserves all message types.)
+5. **HSQLDB File Lock Error:** File-based HSQLDB (`jdbc:hsqldb:file:./data/orderdesk`) allows only one JVM process at a time (`Database lock acquisition failure` on `orderdesk.lck`). Stop the running app before launching another instance, or use PostgreSQL/MySQL in multi-instance deployments.
+6. **System Prompt Not Counted in `maxMessages`:** `supportClient`'s `defaultSystem(SUPPORT_RULES)` is applied freshly on every request and is not stored inside `SPRING_AI_CHAT_MEMORY`.
 
-### 8.2 Can I use Advisors with `stream()`?
-Yes—any advisor implementing `StreamAdvisor` works with `.stream()`.
+---
 
-### 8.3 Why does `EventSource` re-send my question after finishing?
-`EventSource` treats the server closing a stream as a dropped connection and automatically reconnects. Always close it in `source.onerror = () => source.close()`.
+## 8. References
 
-### Key Takeaways
-- Use `.stream().content()` + `produces = MediaType.TEXT_EVENT_STREAM_VALUE` (never `headers = ...`) to stream tokens over SSE in Spring MVC.
-- Wrap chunks in JSON (`Map.of("text", chunk)`) so browser `EventSource` parsers don't strip leading whitespace.
-- Use `POST` + `fetch()` `ReadableStream` for prompts too large for URL query parameters.
-- Attach `.doOnCancel(...)` to observe client disconnects, and configure reverse proxies (`proxy_buffering off; gzip off;`) and async timeouts before production.
-
-### References
-- [Spring AI Reference: ChatClient API](https://docs.spring.io/spring-ai/reference/api/chatclient.html)
-- [MDN: Using Server-Sent Events (`EventSource`)](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events)
-- [HowToDoInJava: Spring AI Streaming Responses with Server-Sent Events](https://howtodoinjava.com/spring-ai/spring-ai-streaming-sse/)
+- [HowToDoInJava: Spring AI Chat Memory: Keep Conversation History](https://howtodoinjava.com/spring-ai/spring-ai-chat-memory/)
+- [Spring AI Reference: Chat Memory & Migration](https://docs.spring.io/spring-ai/reference/api/chat-memory.html)
+- [Spring AI Reference: Session Memory](https://docs.spring.io/spring-ai/reference/api/session.html)
+- [Spring AI Reference: Advisors API](https://docs.spring.io/spring-ai/reference/api/advisors.html)
+- [HSQLDB Documentation: Running and Using HyperSQL](https://hsqldb.org/doc/2.0/guide/running-chapt.html)
