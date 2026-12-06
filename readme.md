@@ -45,3 +45,4 @@ This feature set lets you implement common use cases, such as *"Q&A over your do
 3. [Spring AI Prompts: System Prompt, `PromptTemplate`, and Few-Shot](./spring-ai-prompts-guide/readme.md)
 4. [Spring AI Structured Output: Records, Lists, Maps & Native JSON](./spring-ai-structured-output-guide/readme.md)
 5. [Spring AI Streaming Responses with Server-Sent Events](./spring-ai-streaming-sse-guide/readme.md)
+6. [Spring AI Chat Memory: Keep Conversation History](./spring-ai-chat-memory-guide/readme.md)
