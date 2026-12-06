@@ -7,6 +7,7 @@
   - `../spring-ai-chat-api-fluent-guide/`
   - `../spring-ai-prompts-guide/`
   - `../spring-ai-structured-output-guide/`
+  - `../spring-ai-streaming-sse-guide/`
 - When referencing prerequisite/base setup from an earlier tutorial, link to its archived directory (e.g., `../getting-started-withs-spring-ai-ollama-app/readme.md`).
 
 ---

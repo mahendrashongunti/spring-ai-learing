@@ -1,397 +1,310 @@
-# Spring AI Structured Output: Records, Lists, Maps & Native JSON (`OrderDesk`)
+# Spring AI Streaming Responses with Server-Sent Events (`OrderDesk`)
 
-- **Tutorial Reference:** [HowToDoInJava — Spring AI Structured Output: Records, Lists and Native JSON](https://howtodoinjava.com/spring-ai/structured-output-converters/)
+- **Tutorial Reference:** [HowToDoInJava — Spring AI Streaming Responses with Server-Sent Events](https://howtodoinjava.com/spring-ai/spring-ai-streaming-sse/)
 - **Prerequisites & Earlier Sessions:**
   - Base setup (Maven, Ollama `qwen2.5:3b`, `application.yaml`, Swagger UI): [`getting-started-withs-spring-ai-ollama-app/readme.md`](../getting-started-withs-spring-ai-ollama-app/readme.md)
-  - `ChatClient` fluent API (`supportClient`, `.entity()`, `.chatResponse()`, streaming): [`spring-ai-chat-api-fluent-guide/readme.md`](../spring-ai-chat-api-fluent-guide/readme.md)
+  - `ChatClient` fluent API (`supportClient`, `summaryClient`, `.entity()`, `.chatResponse()`): [`spring-ai-chat-api-fluent-guide/readme.md`](../spring-ai-chat-api-fluent-guide/readme.md)
   - System prompts, `.st` templates, and few-shot evaluation: [`spring-ai-prompts-guide/readme.md`](../spring-ai-prompts-guide/readme.md)
+  - Structured output (`BeanOutputConverter`, records, lists, maps, native JSON): [`spring-ai-structured-output-guide/readme.md`](../spring-ai-structured-output-guide/readme.md)
 
 ---
 
-## 1. How Structured Output Works (`entity()`)
+## 1. Complete Responses vs. Streaming Responses
 
-Structured output lets Java code consume an LLM reply as a strongly typed **record**, **`List`**, or **`Map`** instead of parsing free-form prose. In Spring AI, `.entity(...)` combines prompt formatting (or native JSON schema constraints) with automatic Jackson deserialization.
+When an LLM generates a multi-sentence answer locally (for example, `qwen2.5:3b` on CPU), waiting for the entire reply can take 10–25 seconds:
 
-### Two Modes in Spring AI 2.x
-
-1. **Prompt-Based Mode (Default `.entity(Class)` / `.entity(ParameterizedTypeReference)`):**
-   1. `BeanOutputConverter` inspects your Java type (`record`, enums, `@JsonPropertyDescription`, `List<T>`, or `Map<String, Object>`) and builds a JSON Schema.
-   2. It appends format instructions + that JSON Schema to the end of the user message.
-   3. The model responds with JSON text.
-   4. `BeanOutputConverter` strips any surrounding ` ```json ` Markdown fence and uses Jackson to deserialize the JSON into your Java type.
-   - *Limitation:* Because the schema is only prompt text, a model can still emit extra prose, malformed JSON, or wrong values.
-
-2. **Provider-Native Mode (`ChatClient.EntityParamSpec::useProviderStructuredOutput`):**
-   - Instead of appending schema text to the user prompt, Spring AI sends the JSON schema directly in the provider's native request parameter (for Ollama, the `format` field on `/api/chat`).
-   - Ollama uses grammar/token-constrained decoding so every generated token conforms to the JSON schema (field names, JSON types, enum values, no Markdown fences).
-   - *Important:* Native mode guarantees **structure**, not **factual correctness** or prose rules like word limits.
+- **Blocking (`.call().content()`):** Waits until the model generates the very last token, then returns the full `String`.
+- **Streaming (`.stream().content()`):** Immediately returns a reactive `Flux<String>` that emits small chunks (tokens, word pieces, spaces, or fragments) as soon as the model generates them.
 
 ```text
-Prompt-Based (.entity(Type))
-  User prompt + schema instructions ──► LLM text ──► Strip ```json fence ──► Jackson ──► Java Object
+Blocking (.call().content())
+  Request ──────────────────────────[wait ~19.5 s]──────────────────────────► Complete String (528 B)
 
-Native Structured Output (.entity(Type, ChatClient.EntityParamSpec::useProviderStructuredOutput))
-  User prompt (clean) + Ollama "format" schema ──► Constrained JSON ──► Jackson ──► Java Object
+Streaming (.stream().content())
+  Request ──[0.2 s]──► "Our" ─► " delivery" ─► " charges" ─► ... ─► [22.8 s] ► Stream Complete
 ```
+
+> **Key insight:** Streaming dramatically improves **time-to-first-content** (perceived responsiveness), even though total generation time may be the same or slightly longer. Also, chunks do **not** align to word boundaries—for example, `"INR 49"` can arrive across fragments like `" IN"`, `"R"`, `" "`, `"4"`, `"9"`.
 
 ---
 
-## 2. Project Setup & Configuration
+## 2. How Server-Sent Events (SSE) Carry the Stream
 
-All dependencies come from `spring-ai-starter-model-ollama` (`Spring AI 2.1.0`, `Spring Boot 4.2.0`, Java 25).
+**Server-Sent Events (SSE)** push a stream of text events over a single long-lived HTTP response with `Content-Type: text/event-stream`:
 
-To observe `StructuredOutputValidationAdvisor` validation attempts in logs, [`application.yaml`](src/main/resources/application.yaml) sets advisor logging to `DEBUG`:
+```text
+data:Our
 
-```yaml
-spring:
-  application:
-    name: orderdesk
-  ai:
-    ollama:
-      base-url: http://localhost:11434
-      chat:
-        options:
-          model: qwen2.5:3b
-          temperature: 0.2
-logging:
-  level:
-    org:
-      springframework:
-        ai:
-          chat:
-            client:
-              advisor: DEBUG
+data: delivery
+
+data: charges
+
 ```
 
-*(Note: [`pom.xml`](pom.xml) also configures `spotless-maven-plugin` with Palantir Java Format for consistent code formatting.)*
+- Each event starts with `data:` and ends with a blank line (`\n\n`).
+- SSE is **one-way** (server → client), which fits chat replies where the client sends the prompt once and reads tokens back.
+- **No WebFlux dependency required:** `spring-boot-starter-webmvc` already knows how to subscribe to a `Flux` returned from a controller when `produces = MediaType.TEXT_EVENT_STREAM_VALUE` (`"text/event-stream"`), and Project Reactor (`Flux`) is pulled in transitively by Spring AI.
 
 ---
 
-## 3. Defining Output Models (`TicketTriage` & `OrderLine`)
+## 3. Streaming Endpoints in `StreamSSEController` (`/api/v1/sse`)
 
-### 3.1 Support Ticket Record (`TicketTriage`)
-
-[`TicketTriage`](src/main/java/com/maahi/com/orderdesk/model/TicketTriage.java) defines the fields, allowed enum values, and `@JsonPropertyDescription` hints included in the generated JSON Schema:
+In [`StreamSSEController`](src/main/java/com/maahi/com/orderdesk/controller/StreamSSEController.java), we inject `supportClient` (configured in [`ChatClientConfig`](src/main/java/com/maahi/com/orderdesk/ai/chat/ChatClientConfig.java)) using `@Qualifier("supportClient")` and expose three SSE endpoints under `/api/v1/sse`:
 
 ```java
-package com.maahi.com.orderdesk.model;
+package com.maahi.com.orderdesk.controller;
 
-import com.fasterxml.jackson.annotation.JsonPropertyDescription;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+import reactor.core.publisher.Flux;
 
-public record TicketTriage(
-        @JsonPropertyDescription("Order id such as ORD-1042, or NONE if the message has none")
-        String orderId,
+import java.util.Map;
 
-        @JsonPropertyDescription("summarize the problem One sentence of at most 15 words")
-        String Summary,
+@RestController
+@RequestMapping("/api/v1/sse")
+public class StreamSSEController {
+    private final ChatClient supportClient;
+    private final Logger log = LoggerFactory.getLogger(this.getClass());
 
-        Category category,
-        Priority priority) {
-
-    public enum Category {
-        RETURN,
-        DELIVERY,
-        PAYMENT,
-        WARRANTY,
-        OTHER
+    public StreamSSEController(@Qualifier("supportClient") ChatClient supportClient) {
+        this.supportClient = supportClient;
     }
 
-    public enum Priority {
-        LOW,
-        MEDIUM,
-        HIGH
+    @GetMapping(path = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    ResponseEntity<Flux<String>> see(@RequestParam("q") String question) {
+        Flux<String> response = supportClient.prompt().user(question).stream().content();
+        return ResponseEntity.ok().body(response);
+    }
+
+    // Each piece wrapped in JSON, so the browser keeps its leading space easier to handle
+    @GetMapping(path = "/strearm-json", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    ResponseEntity<Flux<Map<String, String>>> streamJson(@RequestParam("q") String question) {
+
+        Flux<Map<String, String>> response = supportClient.prompt().user(question).stream()
+                .content()
+                .map(output -> Map.of("text", output))
+                .doOnCancel(() -> log.info(" the task was canceled as the client disconnected"));
+        return ResponseEntity.ok().body(response);
+    }
+
+    @PostMapping(path = "/stream-long-json", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    ResponseEntity<Flux<Map<String, String>>> streamLongJson(@RequestBody() String text) {
+        return streamJson(text);
     }
 }
 ```
 
-- **Enums** restrict `category` and `priority` in the JSON Schema via `"enum": [...]`.
-- **`@JsonPropertyDescription`** embeds field guidance directly into the JSON Schema.
-- **Naming tip:** Keep Java field names consistent with prompt instructions (e.g., `summary` vs. `Summary`, since Jackson serializes record components using the exact Java property name).
+### 3.1 Plain-Text SSE Stream (`/api/v1/sse/stream`)
 
-### 3.2 Order Item Record (`OrderLine`)
+Calls `supportClient.prompt().user(question).stream().content()` and returns `Flux<String>` with `produces = MediaType.TEXT_EVENT_STREAM_VALUE`. Spring MVC subscribes to the `Flux` and flushes each fragment as an SSE `data:` line until the model finishes, errors, times out, or the client disconnects.
 
-[`OrderLine`](src/main/java/com/maahi/com/orderdesk/model/OrderLine.java) models a single product-and-quantity pair for list extraction:
-
-```java
-package com.maahi.com.orderdesk.model;
-
-public record OrderLine(String product, int quantity) {}
-```
-
----
-
-## 4. `StructuredController` Endpoints (`/api/v1/struct`)
-
-All endpoints live in [`StructuredController`](src/main/java/com/maahi/com/orderdesk/controller/StructuredController.java) under `/api/v1/struct`. You can test them via `curl` or **Swagger UI** at [http://localhost:8080/swagger-ui.html](http://localhost:8080/swagger-ui.html).
-
-### 4.1 Inspecting the Generated Format Instructions (`/api/v1/struct/format`)
-
-Uses `BeanOutputConverter.getFormat()` directly without calling the model, so you can see the exact instructions and JSON Schema `.entity(TicketTriage.class)` appends in prompt-based mode:
-
-```java
-@GetMapping("/format")
-public ResponseEntity<String> format() {
-    String structFormatInstruction = new BeanOutputConverter<>(TicketTriage.class).getFormat();
-    log.info("structFormatInstruction  = {}", structFormatInstruction);
-    return ResponseEntity.ok().body(structFormatInstruction);
-}
-```
-
-**Test:**
+**Test with `curl -N` (`--no-buffer` disables terminal buffering):**
 
 ```bash
-curl http://localhost:8080/api/v1/struct/format
+curl -N "http://localhost:8080/api/v1/sse/stream?q=Explain%20your%20delivery%20charges%20in%20two%20sentences."
 ```
 
-**Sample Output:**
+**Sample Raw SSE Output:**
 
 ```text
-Your response should be in JSON format. Do not include any explanations, only provide a RFC8259 compliant JSON response following this format without deviation. Do not include markdown code blocks in your response. Remove the ```json markdown from the output. Here is the JSON Schema instance your output must adhere to: ```{
-  "$schema" : "https://json-schema.org/draft/2020-12/schema",
-  "type" : "object",
-  "properties" : {
-    "Summary" : {
-      "type" : "string",
-      "description" : "summarize the problem One sentence of at most 15 words"
-    },
-    "category" : {
-      "type" : "string",
-      "enum" : [ "RETURN", "DELIVERY", "PAYMENT", "WARRANTY", "OTHER" ]
-    },
-    "orderId" : {
-      "type" : "string",
-      "description" : "Order id such as ORD-1042, or NONE if the message has none"
-    },
-    "priority" : {
-      "type" : "string",
-      "enum" : [ "LOW", "MEDIUM", "HIGH" ]
-    }
-  },
-  "required" : [ "Summary", "category", "orderId", "priority" ],
-  "additionalProperties" : false
-}```
+data:Our
+
+data: delivery
+
+data: charges
+
+data: are
+
+data: IN
+
+data:R
+
+data: 
+
+data:4
+
+data:9
+...
 ```
 
-Notice that every record component appears in `"required"` and `"additionalProperties"` is `false`.
+### 3.2 Preserving Leading Spaces with JSON Events (`/api/v1/sse/strearm-json`)
 
----
+*(Note: the route path in [`StreamSSEController`](src/main/java/com/maahi/com/orderdesk/controller/StreamSSEController.java#L31) is `/api/v1/sse/strearm-json`.)*
 
-### 4.2 Extracting a Single Record (`/api/v1/struct/triage`)
-
-Uses prompt-based structured output with the `TRIAGE` system prompt:
-
-```java
-@GetMapping("/triage")
-public ResponseEntity<TicketTriage> triage(@RequestParam("q") String complaint) {
-    TicketTriage response =
-            chatClient.prompt().system(TRIAGE).user(complaint).call().entity(TicketTriage.class);
-    return ResponseEntity.ok().body(response);
-}
-```
-
-**Test Messages:**
-
-```bash
-# Message 1: Double payment with order ID
-curl -G http://localhost:8080/api/v1/struct/triage \
-  --data-urlencode "q=Hi, I paid for order ORD-1042 twice, INR 12,999 was taken two times from my card! Please fix this today."
-
-# Message 2: Delivery inquiry without order ID
-curl -G http://localhost:8080/api/v1/struct/triage \
-  --data-urlencode "q=Do you deliver to Shillong?"
-```
-
-In prompt-based mode on `qwen2.5:3b`, both responses parse into valid `TicketTriage` JSON—but small models can still miss values (for example, returning `orderId: "NONE"` when `ORD-1042` was present, or classifying *"Do you deliver to Shillong?"* as `OTHER` instead of `DELIVERY`). **Valid JSON structure does not guarantee accurate extraction.**
-
----
-
-### 4.3 Extracting a List of Records (`/api/v1/struct/lines`)
-
-Because Java erases generics (`List<OrderLine>`) at runtime, pass a `ParameterizedTypeReference<List<OrderLine>>` so Spring AI asks for a JSON array and Jackson deserializes each element:
-
-```java
-@GetMapping("/lines")
-public ResponseEntity<List<OrderLine>> lines(@RequestParam("msg") String message) {
-    List<OrderLine> orderLineList = chatClient
-            .prompt()
-            .system("List every product and its quantity ")
-            .user(message)
-            .call()
-            .entity(new ParameterizedTypeReference<List<OrderLine>>() {});
-
-    return ResponseEntity.ok().body(orderLineList);
-}
-```
-
-**Test:**
-
-```bash
-curl -G http://localhost:8080/api/v1/struct/lines \
-  --data-urlencode "msg=Please send 2 steel water bottles, one yoga mat and three packs of green tea."
-```
-
-**Sample Response:**
-
-```json
-[
-  {"product": "steel water bottle", "quantity": 2},
-  {"product": "yoga mat", "quantity": 1},
-  {"product": "green tea", "quantity": 3}
-]
-```
-
-Because `quantity` is typed as `int` in [`OrderLine`](src/main/java/com/maahi/com/orderdesk/model/OrderLine.java), the model normalizes words like `"one"` and `"three"` into integers.
-
----
-
-### 4.4 Extracting a Dynamic `Map<String, Object>` (`/api/v1/struct/details`)
-
-When the keys are not known in advance, you can ask for `ParameterizedTypeReference<Map<String, Object>>`:
-
-```java
-@GetMapping("/details")
-public ResponseEntity<Map<String, Object>> details(@RequestParam("msg") String message) {
-    Map<String, Object> response = chatClient
-            .prompt()
-            .system("Extract every detail of this delivery address as key-value pairs")
-            .user(message)
-            .call()
-            .entity(new ParameterizedTypeReference<Map<String, Object>>() {});
-    return ResponseEntity.ok().body(response);
-}
-```
-
-**Test:**
-
-```bash
-curl -G http://localhost:8080/api/v1/struct/details \
-  --data-urlencode "msg=Flat 4B, Sunrise Apartments, 12 MG Road, near City Mall, Pune 411001. Call Ravi on 98200 12345 before coming."
-```
-
-**Why `Map<String, Object>` is risky for fixed fields:** Across repeated runs on `qwen2.5:3b`, key names drift (`Postcode`, `ZipCode`, `PinCode`) and fields like phone number or contact name may be dropped. Whenever you know the expected fields ahead of time, prefer a Java `record`.
-
----
-
-### 4.5 Provider-Native Structured Output (`/api/v1/struct/triage-native`)
-
-Enables Ollama's native `format` JSON schema constraint on a single call using `ChatClient.EntityParamSpec::useProviderStructuredOutput` (same as `spec -> spec.useProviderStructuredOutput()`):
-
-```java
-@GetMapping("/triage-native")
-public ResponseEntity<TicketTriage> triageNative(@RequestParam("q") String complaint) {
-    TicketTriage ticketTriage = chatClient
-            .prompt()
-            .system(TRIAGE)
-            .user(complaint)
-            .call()
-            .entity(TicketTriage.class, ChatClient.EntityParamSpec::useProviderStructuredOutput);
-    return ResponseEntity.ok().body(ticketTriage);
-}
-```
-
-**Test:**
-
-```bash
-curl -G http://localhost:8080/api/v1/struct/triage-native \
-  --data-urlencode "q=Hi, I paid for order ORD-1042 twice, INR 12,999 was taken two times from my card! Please fix this today."
-```
-
-#### Per-Call vs. Client-Wide Native Mode (`AdvisorParams.ENABLE_NATIVE_STRUCTURED_OUTPUT`)
-
-> **Session Q&A:** *Is `AdvisorParams.ENABLE_NATIVE_STRUCTURED_OUTPUT` mandatory if we already pass `useProviderStructuredOutput()`?*
->
-> **No—it is not mandatory.** They are two alternative ways to enable the same native structured output feature at different scopes:
-> - **Per-call:** `.entity(TicketTriage.class, ChatClient.EntityParamSpec::useProviderStructuredOutput)` enables native mode only for that call—ideal when comparing prompt-based `/triage` and native `/triage-native` on the same `ChatClient`.
-> - **Client-wide default:** `builder.defaultAdvisors(AdvisorParams.ENABLE_NATIVE_STRUCTURED_OUTPUT).build()` enables native mode for **every** `.entity(...)` call on that `ChatClient` bean without repeating the lambda. (As seen commented out in [`StructuredController`](src/main/java/com/maahi/com/orderdesk/controller/StructuredController.java#L27-L28).)
-
----
-
-### 4.6 Schema Validation & Bounded Retries (`/api/v1/struct/triage-validate`)
-
-Wraps the call with `StructuredOutputValidationAdvisor`, which validates the raw JSON text returned by the model against the `TicketTriage` JSON Schema. If validation fails, it appends the schema error and retries up to `maxRepeatAttempts` times:
-
-```java
-@GetMapping("/triage-validate")
-public ResponseEntity<TicketTriage> triageValidate(@RequestParam("q") String complaint) {
-    TicketTriage ticketTriage = chatClient
-            .prompt()
-            .system(TRIAGE)
-            .user(complaint)
-            .advisors(StructuredOutputValidationAdvisor.builder()
-                    .outputType(TicketTriage.class)
-                    .maxRepeatAttempts(2)
-                    .build())
-            .call()
-            .entity(TicketTriage.class, ChatClient.EntityParamSpec::useProviderStructuredOutput);
-
-    return ResponseEntity.ok().body(ticketTriage);
-}
-```
-
-With `logging.level.org.springframework.ai.chat.client.advisor: DEBUG` in [`application.yaml`](src/main/resources/application.yaml), each request logs:
+When browsers parse plain-text SSE with `EventSource`, the SSE specification strips **one optional leading space** immediately after `data:`. Because LLM tokenizers frequently emit words with a leading space (`" delivery"`), browsers lose the spaces and glue words together:
 
 ```text
-StructuredOutputValidationAdvisor : Validating JSON output against schema. Attempts left: 2
+OurdeliverychargesarestructuredsuchthattheyarefreeforordersaboveINR499...
 ```
 
-- **No streaming support:** `StructuredOutputValidationAdvisor` only works on synchronous `.call()` chains, not `.stream()`.
-- **Retry cost:** Each retry triggers a full LLM round trip—keep `maxRepeatAttempts` small (`1` or `2`).
+Wrapping each chunk in JSON (`.map(output -> Map.of("text", output))`) protects the leading space inside a JSON string (`{"text":" delivery"}`). Spring MVC serializes each `Map` via Jackson before writing the SSE frame:
+
+```bash
+curl -N "http://localhost:8080/api/v1/sse/strearm-json?q=Explain%20your%20delivery%20charges%20in%20two%20sentences."
+```
+
+**Sample Raw SSE JSON Output:**
+
+```text
+data:{"text":"Our"}
+
+data:{"text":" delivery"}
+
+data:{"text":" charges"}
+```
+
+### 3.3 Streaming Long Prompts via `POST` (`/api/v1/sse/stream-long-json`)
+
+Browser `EventSource` only supports `GET` requests, which limits prompt length to URL query-string limits. Adding a `@PostMapping` that accepts `@RequestBody String text` lets clients send long complaints, pasted order histories, or multi-paragraph context in the HTTP request body and still receive the exact same JSON SSE stream:
+
+```bash
+curl -N -X POST "http://localhost:8080/api/v1/sse/stream-long-json" \
+  -H "Content-Type: text/plain" \
+  --data "I bought a kettle on 2 October, order ORD-1042. It arrived with a cracked lid and the box was wet. Explain your delivery charges in two sentences."
+```
+
+> **Note on hallucinated policies:** Just like blocking calls, streaming only changes **how tokens are delivered**, not **what the model knows**. Since `SUPPORT_RULES` in [`ChatClientConfig`](src/main/java/com/maahi/com/orderdesk/ai/chat/ChatClientConfig.java) defines delivery rules (and not return windows), asking about return policies will cause `qwen2.5:3b` to invent a policy unless you supply it in the prompt or via RAG/tools.
 
 ---
 
-## 5. Comparing the Modes on `qwen2.5:3b`
+## 4. Consuming the Stream in a Browser (`EventSource` vs. `fetch()`)
 
-Benchmark results recorded in the tutorial on the two test messages (*double payment for `ORD-1042`* and *delivery inquiry to Shillong*):
+To render live tokens on an HTML page (such as a static `src/main/resources/static/chat.html`), there are two browser patterns:
 
-| Mode | Correct Answers | Time per Call | What Went Wrong |
-|---|---|---|---|
-| **Format instructions** (`/triage`) | `0 of 2` | `12 to 16 s` | `ORD-1042` replaced by `NONE`; delivery question filed as `OTHER` |
-| **Native output** (`/triage-native`) | `4 of 4` | `7 to 12 s` | One `summary` exceeded the 15-word description |
-| **Native output + validation** (`/triage-validate`) | `2 of 2` | `7 to 9 s` | Nothing |
-| **Validation without native output** | `1 of 2` | `14 s`; HTTP 500 after `29 s` | Model wrapped JSON in ` ```json ` fences; failed validation retries |
+1. **`EventSource` (for `GET` endpoints):**
+   ```javascript
+   // JSON stream preserves leading spaces
+   const source = new EventSource("/api/v1/sse/strearm-json?q=" + encodeURIComponent(question));
+   source.onmessage = (event) => {
+     answerEl.textContent += JSON.parse(event.data).text;
+   };
+   source.onerror = () => source.close(); // Prevent auto-reconnect after stream ends!
+   ```
+   - **Important:** When the server finishes and closes the SSE response, `EventSource` fires `onerror` and **automatically reconnects** a few seconds later—which would re-send the user's question to the LLM! Always call `source.close()` inside `onerror`.
 
-Notice that native mode was both **more accurate** and **faster** because the user message did not carry the verbose JSON schema instructions on every call and Ollama constrained decoding directly.
+2. **`fetch()` + `ReadableStream` (for `POST` endpoints):**
+   ```javascript
+   const response = await fetch("/api/v1/sse/stream-long-json", {
+     method: "POST",
+     headers: { "Content-Type": "text/plain" },
+     body: text
+   });
+   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+   let buffer = "";
+   while (true) {
+     const { value, done } = await reader.read();
+     if (done) break;
+     buffer += value;
+     const events = buffer.split("\n\n");
+     buffer = events.pop(); // Keep any partial event frame for the next chunk
+     for (const event of events) {
+       if (event.startsWith("data:")) {
+         answerEl.textContent += JSON.parse(event.slice(5)).text;
+       }
+     }
+   }
+   ```
+   - TCP/stream reads do not align with `\n\n` SSE event boundaries, so keep the trailing partial frame in `buffer` until the next `reader.read()`.
+   - Unlike `EventSource`, `fetch()` does not auto-reconnect when `done` is `true`.
 
 ---
 
-## 6. Common Traps
+## 5. Handling Client Disconnects (`doOnCancel`)
 
-### 6.1 In Native Mode, Still Describe Semantics in the System Prompt
-Native mode restricts the **JSON structure** (enum names, types, required keys), **not** which enum value fits the customer's meaning. Without clear `Category:` and `Order id:` guidance in `TRIAGE`, `qwen2.5:3b` picked valid enum values for the wrong reason (e.g., `PAYMENT` for a delivery question).
+If a user closes the browser tab or starts a new query mid-stream, the underlying HTTP connection closes. When Spring MVC attempts to write the next chunk, it detects the closed socket and **cancels** the `Flux`, which stops Spring AI from reading further tokens from Ollama.
 
-### 6.2 Optional Fields Get Skipped; Required Fields Get Invented
-Marking a field with `@JsonProperty(required = false)` removes it from `"required"` in the schema, which often causes small models in native mode to omit it completely (returning `null` even when `ORD-1042` is in the text). Keep it required and define an explicit sentinel like `"NONE"` when absent, then validate in Java code.
+In [`StreamSSEController.streamJson`](src/main/java/com/maahi/com/orderdesk/controller/StreamSSEController.java#L37), `.doOnCancel(...)` hooks into that cancellation event:
 
-### 6.3 Validation Advisor Without Native Mode Breaks on Markdown Fences
-`BeanOutputConverter` strips ` ```json ` fences before Jackson parses, so plain `.entity(...)` tolerates fenced output. However, `StructuredOutputValidationAdvisor` validates the **raw text** before conversion—so a Markdown fence fails JSON parsing (`Unexpected character ('`')`) and burns through retries until failing with HTTP 500 if the final retry is also fenced. Combining `StructuredOutputValidationAdvisor` with native mode prevents fences altogether.
+```java
+.doOnCancel(() -> log.info(" the task was canceled as the client disconnected"));
+```
 
-### 6.4 Keep Field Names Consistent Across Record, Schema, and Prompt
-If the Java record defines `Summary` (capital `S`) while the `TRIAGE` prompt refers to `summary` (lowercase), or if prompt and record field names diverge, small models have to bridge the mismatch. Keep names identical everywhere.
+**Test cancellation with `curl --max-time 2`:**
+
+```bash
+curl -N --max-time 2 "http://localhost:8080/api/v1/sse/strearm-json?q=Explain%20your%20delivery%20charges%20in%20two%20sentences."
+```
+
+After 2 seconds, `curl` aborts the connection and Spring Boot logs:
+
+```text
+INFO ... c.m.c.o.controller.StreamSSEController :  the task was canceled as the client disconnected
+```
+
+Use `doOnCancel()` to clean up timers, metrics, or mark partial answers as aborted.
 
 ---
 
-## 7. FAQs & Key Takeaways
+## 6. Production Considerations (Proxies & Timeouts)
 
-### 7.1 Do I still need `BeanOutputConverter` directly?
-Rarely. `.entity(...)` creates and applies `BeanOutputConverter` automatically for records, `List<T>`, and `Map<String, Object>`. Calling `new BeanOutputConverter<>(MyRecord.class).getFormat()` is mainly useful for debugging the generated schema instructions (as in `/api/v1/struct/format`).
+1. **Reverse Proxy Buffering (e.g., nginx):**
+   Proxies and gzip compression often buffer the entire HTTP response before forwarding it, erasing the live-streaming experience. For streaming paths, disable buffering and compression in the proxy:
+   ```nginx
+   location /api/v1/sse/ {
+       proxy_pass http://localhost:8080;
+       proxy_buffering off;
+       gzip off;
+   }
+   ```
+   *(Spring Boot does not gzip `text/event-stream` by default—avoid adding it to `server.compression.mime-types`.)*
 
-### 7.2 Does native structured output work with every AI provider?
-No. Only providers whose Spring AI `ChatOptions` implement `StructuredOutputChatOptions` (such as Ollama and OpenAI) support native JSON schema constraints. Prompt-based `.entity(...)` works with every chat model.
+2. **Async Request Timeouts:**
+   Spring MVC executes `Flux` responses as Servlet async requests. Tomcat's default async timeout is **30 seconds**. If long LLM streams can exceed 30 seconds, raise `spring.mvc.async.request-timeout` in `application.yaml`.
 
-### 7.3 Can `StructuredOutputValidationAdvisor` validate business rules (like database order IDs)?
-No. It validates only JSON syntax and JSON Schema compliance (types, required keys, enum values). Domain checks—such as verifying `ORD-1042` exists in your database or validating refund eligibility—must happen in Java code after `.entity(...)` returns.
+3. **Streaming Structured Output (`entity()`):**
+   Spring AI does **not** stream typed Java records via `.entity(...)` directly because Jackson cannot parse a half-written JSON object mid-stream. Use `.stream().content()` for human-readable prose and `.call().entity(...)` for structured Java objects.
 
-### 7.4 Can I stream a structured Java record?
-No. `.entity(...)` needs the complete JSON payload to deserialize a valid Java object. You can stream raw JSON text with `.stream().content()` and parse after completion, but partial chunks cannot be treated as validated records.
+---
+
+## 7. Common Traps & Session Q&As
+
+### 7.1 Trap: Using `headers = TEXT_EVENT_STREAM_VALUE` Instead of `produces = TEXT_EVENT_STREAM_VALUE`
+> **Session Discovery:** Using `@GetMapping(path = "/stream", headers = MediaType.TEXT_EVENT_STREAM_VALUE)` caused `curl -X GET ... -H 'accept: */*'` (and Swagger UI) to fail.
+
+- **`headers = "text/event-stream"`** tells Spring MVC: *"Only match requests that contain a custom HTTP **request header** literally named `text/event-stream`."* A normal `Accept: */*` or `Accept: text/event-stream` header will **not** match, returning **404 Not Found**.
+- **`produces = MediaType.TEXT_EVENT_STREAM_VALUE`** is the required attribute: it matches `*/*` or `text/event-stream`, sets the **response** `Content-Type: text/event-stream`, and instructs Spring MVC to flush each `Flux` item as an SSE `data:` frame.
+
+### 7.2 Trap: Missing Space After `:` in `application.yaml`
+In [`application.yaml`](src/main/resources/application.yaml#L12), writing `max-attempts:1` without a space makes YAML treat it as a plain scalar string instead of a key-value pair. Always leave a space after the colon: `max-attempts: 1`.
+
+### 7.3 Trap: Testing SSE Without `curl -N` or via Swagger UI
+- Without `-N` (`--no-buffer`), `curl` buffers output in memory until chunks grow or the stream finishes.
+- Swagger UI also buffers the entire response body before rendering it. Use `curl -N` or a browser (`EventSource` / `fetch()`) to observe chunks arrive live.
+
+### 7.4 Q&A: `@RestController()` vs `@RestController` — Is There Any Difference?
+**No functional difference.** In Java, empty `()` on an annotation is optional when no attributes are passed—`@RestController` and `@RestController()` compile to identical bytecode.
+- Its only optional attribute (`value`) sets the **Spring bean name**, not the HTTP URL path:
+  ```java
+  @RestController("customControllerBean") // sets bean name, NOT URL path
+  @RequestMapping("/api/v1/sse")          // sets base HTTP URL path
+  ```
+- **Convention:** Omit empty parentheses (`@RestController`).
+
+---
+
+## 8. FAQs & Key Takeaways
+
+### 8.1 Do I need Spring WebFlux to stream from Spring AI?
+No. Spring MVC (`spring-boot-starter-webmvc`) streams any returned `Flux<T>` as SSE when `produces = MediaType.TEXT_EVENT_STREAM_VALUE` is set, and Reactor is already included with Spring AI.
+
+### 8.2 Can I use Advisors with `stream()`?
+Yes—any advisor implementing `StreamAdvisor` works with `.stream()`.
+
+### 8.3 Why does `EventSource` re-send my question after finishing?
+`EventSource` treats the server closing a stream as a dropped connection and automatically reconnects. Always close it in `source.onerror = () => source.close()`.
 
 ### Key Takeaways
-- Prefer **Java `record`s** over `Map<String, Object>` whenever fields are known ahead of time.
-- Use `ParameterizedTypeReference<List<T>>` when extracting multiple items from one prompt.
-- Combine **native structured output** (`useProviderStructuredOutput` or `AdvisorParams.ENABLE_NATIVE_STRUCTURED_OUTPUT`) with clear system prompt instructions for reliable extraction.
-- Validate **business truth** in Java code—never confuse valid JSON schema with valid business facts.
+- Use `.stream().content()` + `produces = MediaType.TEXT_EVENT_STREAM_VALUE` (never `headers = ...`) to stream tokens over SSE in Spring MVC.
+- Wrap chunks in JSON (`Map.of("text", chunk)`) so browser `EventSource` parsers don't strip leading whitespace.
+- Use `POST` + `fetch()` `ReadableStream` for prompts too large for URL query parameters.
+- Attach `.doOnCancel(...)` to observe client disconnects, and configure reverse proxies (`proxy_buffering off; gzip off;`) and async timeouts before production.
 
 ### References
-- [Spring AI Reference: Structured Output Converter](https://docs.spring.io/spring-ai/reference/api/structured-output-converter.html)
 - [Spring AI Reference: ChatClient API](https://docs.spring.io/spring-ai/reference/api/chatclient.html)
-- [Ollama Docs: Structured Outputs](https://docs.ollama.com/capabilities/structured-outputs)
-- [HowToDoInJava: Spring AI Structured Output](https://howtodoinjava.com/spring-ai/structured-output-converters/)
+- [MDN: Using Server-Sent Events (`EventSource`)](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events)
+- [HowToDoInJava: Spring AI Streaming Responses with Server-Sent Events](https://howtodoinjava.com/spring-ai/spring-ai-streaming-sse/)

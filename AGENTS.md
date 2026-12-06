@@ -8,6 +8,7 @@ This repository (`spring-ai-learning`) maintains standalone, snapshot copies of 
   2. `spring-ai-chat-api-fluent-guide/` — Spring AI `ChatClient` API: Fluent Chat Guide.
   3. `spring-ai-prompts-guide/` — Spring AI Prompts: System Prompt, `PromptTemplate`, and Few-Shot.
   4. `spring-ai-structured-output-guide/` — Spring AI Structured Output: Records, Lists, Maps & Native JSON.
+  5. `spring-ai-streaming-sse-guide/` — Spring AI Streaming Responses with Server-Sent Events.
 
 ## Tutorial Session Lifecycle (For All AI Agents)
 

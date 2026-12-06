@@ -1,0 +1,21 @@
+spring:
+  application:
+    name: orderdesk
+  ai:
+    ollama:
+      base-url: http://localhost:11434
+      chat:
+        options:
+          model: qwen2.5:3b
+          temperature: 0.2
+      retry:
+        max-attempts: 1
+
+logging:
+  level:
+    org:
+      springframework:
+        ai:
+          chat:
+            client:
+              advisor: DEBUG
