@@ -9,8 +9,7 @@ spring:
           model: qwen2.5:3b
           temperature: 0.2
       retry:
-        max-attempts=1:
-
+        max-attempts: 1
 
 logging:
   level:
