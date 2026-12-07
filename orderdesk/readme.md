@@ -1,278 +1,226 @@
-# Spring AI Session Memory (`OrderDesk`)
+# Spring AI `EmbeddingModel`: Vector Embedding Example (`OrderDesk`)
 
-- **Official Spring AI 2.1.0 Docs:** [Session Memory Overview](https://docs.spring.io/spring-ai/reference/api/session.html) · [Concepts](https://docs.spring.io/spring-ai/reference/api/session/concepts.html) · [ChatClient Integration](https://docs.spring.io/spring-ai/reference/api/session/chat-client.html) · [Event Filtering](https://docs.spring.io/spring-ai/reference/api/session/event-filter.html) · [Compaction](https://docs.spring.io/spring-ai/reference/api/session/compaction.html) · [Recall](https://docs.spring.io/spring-ai/reference/api/session/recall.html) · [JDBC Repository](https://docs.spring.io/spring-ai/reference/api/session/jdbc.html)
+- **Tutorial Reference:** [HowToDoInJava — Spring AI EmbeddingModel: Vector Embedding Example](https://howtodoinjava.com/spring-ai/vector-embedding-example/)
+- **Official Spring AI Docs:** [Embeddings Model API](https://docs.spring.io/spring-ai/reference/api/embeddings.html) · [Ollama Embeddings](https://docs.spring.io/spring-ai/reference/api/embeddings/ollama-embeddings.html)
 - **Prerequisites & Earlier Sessions:**
   - Base setup (Maven, Ollama `qwen2.5:3b`, `application.yaml`, Swagger UI): [`getting-started-withs-spring-ai-ollama-app/readme.md`](../getting-started-withs-spring-ai-ollama-app/readme.md)
-  - Legacy `ChatMemory` API (deprecated in `2.1.0`, removed in `3.0.0`): [`spring-ai-chat-memory-guide/readme.md`](../spring-ai-chat-memory-guide/readme.md)
+  - `ChatClient` fluent API (`supportClient`, `summaryClient`): [`spring-ai-chat-api-fluent-guide/readme.md`](../spring-ai-chat-api-fluent-guide/readme.md)
+  - System prompts, `.st` templates, and few-shot evaluation: [`spring-ai-prompts-guide/readme.md`](../spring-ai-prompts-guide/readme.md)
+  - Structured output (`BeanOutputConverter`, records, lists, maps): [`spring-ai-structured-output-guide/readme.md`](../spring-ai-structured-output-guide/readme.md)
+  - Streaming responses with Server-Sent Events: [`spring-ai-streaming-sse-guide/readme.md`](../spring-ai-streaming-sse-guide/readme.md)
 
 ---
 
-## 1. Why Session Memory Replaces `ChatMemory` in Spring AI `2.1.0`
+## 1. What Does an Embedding Represent?
 
-Legacy `ChatMemory` stored a flat, mutable list of messages per conversation ID and had key limitations: `JdbcChatMemoryRepository` dropped tool calls/results, and naive message-count windows could cut right between a tool call and its response.
+An **embedding model** converts input text into a fixed-length array of floating-point numbers (`float[]` in Spring AI). With `nomic-embed-text`, **every text**—whether 4 words or 200 words—produces a **768-dimensional vector**.
 
-**Session Memory** fixes this with two core ideas:
-1. **Append-only event log (`SessionEvent`):** Every message (user, assistant, tool call, tool response, media, reasoning) and lifecycle marker (`COMPACTION`) is appended once and never mutated or deleted during normal operation.
-2. **Turn-aware active view (`CompactionBoundary` + `EventFilter`):** Prompts are assembled from a projection of the log on **turn boundaries** (1 user message + all assistant/tool rounds until the next user message), so the model never sees an orphaned tool result or an answer without its question.
+- Individual coordinates have no standalone human meaning; the vector works as a **coordinate / direction in 768D semantic space**.
+- Texts with similar meaning tend to point in similar directions, letting you rank candidate policies even when a customer's question uses completely different words from the stored policy (e.g., *"send back a jacket"* matching *"You can return most items within 10 days of delivery."*).
 
----
-
-## 2. Core Class Architecture
-
-![Spring AI Session Core Classes](https://docs.spring.io/spring-ai/reference/_images/session/session-core-classes.svg)
-
-*Source: [Spring AI Reference — Session Core Classes](https://docs.spring.io/spring-ai/reference/_images/session/session-core-classes.svg)*
-
-```mermaid
-classDiagram
-    class SessionService {
-        <<interface>>
-        +create(request) Session
-        +findById(id) Session
-        +findByMetadata(name, value) List~Session~
-        +appendEvent(event)
-        +appendMessage(id, message)
-        +getEvents(id, filter) List~SessionEvent~
-        +getMessages(id) List~Message~
-        +getActiveMessages(id) List~Message~
-        +compact(id, trigger, strategy) CompactionResult
-        +delete(id)
-        +deleteExpiredSessions(before) int
-    }
-
-    class DefaultSessionService {
-        +builder()
-    }
-
-    class SessionRepository {
-        <<interface>>
-        +save(session) Session
-        +saveIfAbsent(session) boolean
-        +findById(id) Session
-        +findByMetadata(name, value) List~Session~
-        +delete(id)
-        +deleteExpiredSessions(before) int
-        +appendEvent(event)
-        +appendEvents(id, events, expectedVersion) boolean
-        +getEventVersion(id) long
-        +findEvents(id, filter) List~SessionEvent~
-    }
-
-    class InMemorySessionRepository
-    class JdbcSessionRepository
-
-    class Session {
-        +id
-        +createdAt
-        +expiresAt
-        +metadata: Map
-    }
-
-    class SessionEvent {
-        +id
-        +sessionId
-        +timestamp
-        +type: EventType
-        +message: Message
-        +payload: Map
-        +metadata: Map
-        +hasMessage() boolean
-        +isSynthetic() boolean
-        +isTurnStart() boolean
-    }
-
-    class EventType {
-        +name
-        +MESSAGE$
-        +COMPACTION$
-        +of(name)$ EventType
-        +canCarryMessage() boolean
-    }
-
-    class EventFilter {
-        <<record>>
-        +activeView
-        +messageTypes
-        +eventTypes
-        +excludeSynthetic
-        +window: Window
-        +all()$
-        +active()$
-        +lastN(n)$
-        +merge(other) EventFilter
-        +apply(events) List~SessionEvent~
-    }
-
-    class CompactionBoundary {
-        <<record>>
-        +pinnedEventIds
-        +summaryEventIds
-        +preservedEventIds
-        +project(log)$ List~SessionEvent~
-    }
-
-    SessionService <|.. DefaultSessionService
-    DefaultSessionService --> SessionRepository : persists through
-    SessionRepository <|.. InMemorySessionRepository
-    SessionRepository <|.. JdbcSessionRepository
-    SessionService ..> Session : creates, finds
-    SessionService ..> SessionEvent : appends, reads
-    SessionService ..> EventFilter : reads with
-    SessionEvent "*" --> "1" Session : belongs to (sessionId)
-    SessionEvent --> EventType
-    EventFilter ..> CompactionBoundary : projects the view with
+```text
+Question: "How many days do I have to send back a jacket?"
+   │
+   ▼ embeddingModel.embed(question)  ──► float[768] (qVec)
+                                             │
+   ┌─────────────────────────────────────────┼─────────────────────────────────────────┐
+   ▼                                         ▼                                         ▼
+"return within 10 days" (pVec0)     "free above INR 499" (pVec1)             "1-year warranty" (pVec2)
+   cosine = 0.695 (Top Match)          cosine = 0.421                           cosine = 0.419
 ```
 
-### How Each Core Type Works
-
-| Type | Responsibility | Key Details |
-| --- | --- | --- |
-| **`SessionService`** & **`DefaultSessionService`** | Primary application & advisor API | Manages session lifecycle, event appends, active-view reads (`getActiveMessages`), keyword search (`searchEvents`), compaction (`compact`), and expiration cleanup (`deleteExpiredSessions`). |
-| **`SessionRepository`** | Persistence SPI | Implemented by `InMemorySessionRepository` (for tests/local in-memory) and `JdbcSessionRepository` (for SQL DBs). Uses optimistic locking (`expectedVersion`) so concurrent compactions cannot collide. |
-| **`Session`** | Immutable conversation identity & metadata | Holds `id`, `createdAt`, `expiresAt` (60-day default TTL when created by `SessionService`), and `metadata` map (`SessionAttributes.PRINCIPAL_NAME`, `AGENT_NAME`, `AGENT_VERSION`, `AGENT_MODEL`). Does **not** embed messages directly. |
-| **`SessionEvent`** | Immutable log entry | Wraps either a Spring AI `Message` (when `type == EventType.MESSAGE`) or a structured JSON `payload` map for custom/lifecycle events. Exposes `hasMessage()`, `isSynthetic()` (for compaction summary turns), and `isTurnStart()` (marks real `UserMessage` turn boundaries). |
-| **`EventType`** | Open event taxonomy | Built-in `EventType.MESSAGE` and `EventType.COMPACTION`, or custom types via `EventType.of("MY_APP.PROGRESS")` (uppercase/digits/underscores/dots, max 64 chars). Only `MESSAGE` events participate in prompts and compaction. |
-| **`EventFilter`** | Read-side query & windowing | Selects whole log (`EventFilter.all()`) vs. active view (`EventFilter.active()`), filters by `messageTypes` / `eventTypes` / `excludeSynthetic`, and slices `lastN(n)`. **`lastN` always extends backward to the start of the turn it lands in**, keeping turns intact. |
-| **`CompactionBoundary`** | Append-only view projection | Stored as the payload of a `COMPACTION` event. Lists `pinnedEventIds` (latest stored system prompt / preamble), `summaryEventIds` (synthetic summary turn), and `preservedEventIds` (recent verbatim turns). Everything older stays in the log for recall, hidden from the active prompt. |
-
 ---
 
-## 3. Filtering, Compaction & Recall Explained
+## 2. Pulling the Embedding Model & Configuring `OrderDesk`
 
-### 3.1 Read-Side (`EventFilter`) vs. Write-Side (`MessageFilter`)
+Chat models (`qwen2.5:3b`) are trained to generate text, whereas embedding models (`nomic-embed-text`) are trained to map text meaning into vector space (and are much smaller/faster: ~274 MB vs. ~1.9 GB).
 
-- **`EventFilter` (Read side):** Controls which stored `SessionEvent` items are loaded into the prompt. Excluded events remain in the database log.
-  - `EventFilter.all()` — whole raw log (boundaries + covered turns included).
-  - `EventFilter.active()` — message events in the active view defined by the latest `COMPACTION` boundary.
-  - `EventFilter.lastN(n)` — newest `n` matching events, extended back to the turn start (`SessionEvent.isTurnStart()`).
-  - Per-request override on `ChatClient`: pass `SessionMemoryAdvisor.EVENT_FILTER_CONTEXT_KEY`.
-- **`MessageFilter` (Write side):** Configured on `SessionMemoryAdvisor` to control which messages get persisted in the first place (e.g., `MessageFilter.skipEmptyMessages()` is default; `MessageFilter.containsText("secret").negate()`). Tool calls and tool results are **always** stored regardless of `MessageFilter`.
+### 2.1 Pull `nomic-embed-text` in Ollama
 
-### 3.2 Compaction (`CompactionTrigger` + `CompactionStrategy`)
-
-When conversations grow long, compaction appends a `COMPACTION` boundary (never mutating/deleting old rows):
-- **Triggers (when to compact):**
-  - `new TurnCountTrigger(20)` — triggers after 20 non-synthetic user turns.
-  - `TokenCountTrigger.builder().threshold(4000).build()` — triggers when estimated prompt tokens cross 4,000.
-  - `CompositeCompactionTrigger.anyOf(...)` — combines multiple triggers.
-- **Strategies (what stays in the view):**
-  - `WindowCompactionStrategy.builder().lastEvents(20).build()`
-  - `WindowCompactionStrategy.builder().lastTurns(10).build()`
-  - `WindowCompactionStrategy.builder().tokenBudget(4000).build()`
-  - Optional `ChatModelSummarizer` (passed to `WindowCompactionStrategy`) summarizes covered turns into a synthetic summary turn (`SessionEvent.isSynthetic() == true`).
-
-### 3.3 Recall (`SessionService.searchEvents` & `SessionRecallTools`)
-
-Because covered messages stay in the log, you can search across the **entire history** (not just the active view):
-- **Programmatic search:** `sessionService.searchEvents(sessionId, EventQuery.keyword("invoice"))` (supports `keywords(...)`, `MatchMode.ANY` / `ALL`, `since(...)`, `page`, `pageSize`).
-- **Model-callable tool (`conversation_search`):** Attach `SessionRecallTools.builder(sessionService).build()` to `ChatClient` so the LLM can look up older facts evicted by compaction (optionally passing `sessionId` automatically via `SessionAdvisors.builder(sessionService).sessionIdInToolContext(true)`).
-
----
-
-## 4. `OrderDesk` Setup (Spring Boot + H2 + JDBC Session Starter)
-
-### 4.1 Dependencies (`pom.xml`)
-
-In [`pom.xml`](pom.xml#L48-L56), legacy `spring-ai-starter-model-chat-memory-repository-jdbc` and `hsqldb` are replaced with:
-
-```xml
-<dependency>
-    <groupId>org.springframework.ai</groupId>
-    <artifactId>spring-ai-starter-model-session-jdbc</artifactId>
-</dependency>
-<dependency>
-    <groupId>com.h2database</groupId>
-    <artifactId>h2</artifactId>
-    <scope>runtime</scope>
-</dependency>
+```bash
+ollama pull nomic-embed-text
+ollama list
 ```
 
-- `spring-ai-starter-model-session-jdbc` pulls in `spring-ai-session`, `spring-ai-session-advisor`, `spring-ai-session-jdbc`, and auto-configurations that create `JdbcSessionRepository` and `SessionService` beans from your `DataSource`.
-- **Why H2 instead of HSQLDB?** In Spring AI `2.1.0`, `JdbcSessionRepository` supports **PostgreSQL, MySQL, MariaDB, Microsoft SQL Server, and H2** out of the box (creating `AI_SESSION`, `AI_SESSION_INDEX`, and `AI_SESSION_EVENT`). HSQLDB has no built-in Session dialect yet and rejects startup with `IllegalStateException`.
+### 2.2 Configure `application.yaml`
 
-### 4.2 Configuration (`application.yaml`)
-
-In [`application.yaml`](src/main/resources/application.yaml#L11-L19):
+`spring-ai-starter-model-ollama` in [`pom.xml`](pom.xml#L44-L47) auto-configures an `OllamaEmbeddingModel` bean implementing Spring AI's `EmbeddingModel` interface. In [`application.yaml`](src/main/resources/application.yaml#L4-L14), set `spring.ai.ollama.embedding.options.model` explicitly alongside the chat model:
 
 ```yaml
 spring:
   ai:
-    chat:
-      retry:
-        max-attempts: 1
-    session:
-      repository:
-        jdbc:
-          initialize-schema: always
-  datasource:
-    url: jdbc:h2:file:./data/orderdesk-session
+    ollama:
+      base-url: http://localhost:11434
+      ## Embedding model for RAG (ollama pull nomic-embed-text)
+      embedding:
+        options:
+          model: nomic-embed-text
+      chat:
+        options:
+          model: qwen2.5:3b
+          temperature: 0.2
 ```
 
-### 4.3 Controller ([`SessionMemoryController`](src/main/java/com/maahi/com/orderdesk/controller/SessionMemoryController.java))
-
-[`SessionMemoryController`](src/main/java/com/maahi/com/orderdesk/controller/SessionMemoryController.java#L16-L82) injects `supportClient` (`@Qualifier("supportClient")`) and auto-configured `SessionService`, wires `SessionMemoryAdvisor.builder(sessionService).build()`, and exposes `/api/v1/session` endpoints:
-
-- `GET /api/v1/session/chat/{customer_id}?q=...` — stateless baseline without memory advisor.
-- `POST /api/v1/session/chat/{customer_id}` — stateful chat passing `.param(SessionMemoryAdvisor.SESSION_ID_CONTEXT_KEY, customer_id)`.
-- `GET /api/v1/session/chat/history/{customer_id}` — reads active messages via `sessionService.getActiveMessages(customer_id)`.
-- `DELETE /api/v1/session/chat/{customer_id}` — deletes the session and all its events via `sessionService.delete(customer_id)`.
-- `GET /api/v1/session/ask-with-usage?question=...` — returns answer + token usage metadata.
+> **Important:** Without `spring.ai.ollama.embedding.options.model: nomic-embed-text`, Spring AI defaults to `mxbai-embed-large` and fails with an HTTP `404` from Ollama if that model hasn't been pulled.
 
 ---
 
-## 5. Testing with `curl`
+## 3. Generating & Comparing Vectors (`EmbeddingController`)
 
-```bash
-# 1. Stateful session chat (creates session "priya" automatically on first call)
-curl -X POST "http://localhost:8080/api/v1/session/chat/priya" \
-  -H "Content-Type: text/plain" \
-  -d "Hi, I am Priya. My order number is ORD-1042."
-
-curl -X POST "http://localhost:8080/api/v1/session/chat/priya" \
-  -H "Content-Type: text/plain" \
-  -d "What is my order number?"
-
-# 2. Inspect active messages for Priya
-curl "http://localhost:8080/api/v1/session/chat/history/priya"
-
-# 3. Verify isolation with Rahul
-curl -X POST "http://localhost:8080/api/v1/session/chat/rahul" \
-  -H "Content-Type: text/plain" \
-  -d "What is my order number?"
-
-# 4. Delete Priya's session
-curl -X DELETE "http://localhost:8080/api/v1/session/chat/priya"
-```
-
----
-
-## 6. Session Notes & Q&A
-
-### Q: `SessionAdvisors` vs `SessionMemoryAdvisor` — what is the difference?
-
-`SessionAdvisors` is a builder/factory that packages **two advisors** (`SessionTurnAdvisor` + `SessionMemoryAdvisor`) as a `List<Advisor>` at their default orders around `ChatClient`'s tool-calling loop, plus the `SessionAdvisors.session(sessionId)` helper.
-
-| Option | Scope | What It Gives You |
-| --- | --- | --- |
-| **`SessionMemoryAdvisor` alone** | Inside the tool-calling loop (`HIGHEST_PRECEDENCE + 1000`, runs on **every model round**) | Loads active view (`EventFilter`) into the prompt and persists user messages, tool results (when followed by a model round), and assistant replies. **No compaction**, and **`returnDirect` tool results are not stored**. |
-| **`SessionAdvisors.builder(sessionService)`** (`SessionTurnAdvisor` + `SessionMemoryAdvisor`) | **Turn advisor outside** the loop (`HIGHEST_PRECEDENCE + 200`) + **Memory advisor inside** (`HIGHEST_PRECEDENCE + 1000`) | Full session lifecycle: history + **compaction** (`TurnCountTrigger` + `WindowCompactionStrategy` / summarization, optional `asyncCompaction(true)`), **stores `returnDirect` tool results**, reconciles earlier unanswered tool calls, and optional `sessionIdInToolContext(true)` for recall tools. |
-| **`SessionTurnAdvisor` alone** | Outside the tool-calling loop (`HIGHEST_PRECEDENCE + 200`, runs **once per `ChatClient` call**) | Manages session creation, compaction, and dangling tool results—stores **zero** user/assistant conversation messages on its own. |
+[`EmbeddingController`](src/main/java/com/maahi/com/orderdesk/controller/EmbeddingController.java) injects `EmbeddingModel` directly (provider-agnostic interface) and exposes two endpoints under `/api/v1/embedding`:
 
 ```java
-// SessionMemoryAdvisor alone (history only, no compaction)
-SessionMemoryAdvisor memoryAdvisor = SessionMemoryAdvisor.builder(sessionService)
-        .eventFilter(EventFilter.lastN(50))
-        .build();
+package com.maahi.com.orderdesk.controller;
 
-// SessionAdvisors (full setup: SessionTurnAdvisor + SessionMemoryAdvisor)
-List<Advisor> sessionAdvisors = SessionAdvisors.builder(sessionService)
-        .compaction(new TurnCountTrigger(20),
-                WindowCompactionStrategy.builder().lastTurns(10).build())
-        .asyncCompaction(true)
-        .memory(m -> m.eventFilter(EventFilter.lastN(50)))
-        .build();
+import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
 
-// Per-request usage:
-// .advisors(a -> a.advisors(sessionAdvisors))
-// .advisors(SessionAdvisors.session(customerId))
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+
+@RestController
+@RequestMapping("/api/v1/embedding")
+public class EmbeddingController {
+    private final EmbeddingModel embeddingModel;
+
+    public EmbeddingController(EmbeddingModel embeddingModel) {
+        this.embeddingModel = embeddingModel;
+    }
+
+    @GetMapping("/embed")
+    public ResponseEntity<Map<String, String>> getVectorsForAText(@RequestParam String text) {
+        float[] vector = embeddingModel.embed(text);
+        return ResponseEntity.ok()
+                .body(Map.of(
+                        "vector-dimensions",
+                        String.valueOf(vector.length),
+                        "vector-first_five",
+                        Arrays.toString(Arrays.copyOf(vector, 5))));
+    }
+
+    public record SentenceScore(String sentence, double score) {}
+
+    static final List<String> POLICY_SENTENCES = List.of(
+            "You can return most items within 10 days of delivery.",
+            "Delivery is free for orders above INR 499.",
+            "Electronics come with a 1-year manufacturer warranty.",
+            "Cash on delivery is available for orders up to INR 5,000.");
+
+    @GetMapping("/similar")
+    public ResponseEntity<List<SentenceScore>> similar(@RequestParam("q") String question) {
+        float[] questionVector = embeddingModel.embed(question);
+        List<float[]> sentenceVectors = embeddingModel.embed(POLICY_SENTENCES);
+
+        List<SentenceScore> sentenceScoreList = POLICY_SENTENCES.stream()
+                .map(s -> new SentenceScore(
+                        s, cosineSimilarity(questionVector, sentenceVectors.get(POLICY_SENTENCES.indexOf(s)))))
+                .sorted(Comparator.comparingDouble(SentenceScore::score).reversed())
+                .toList();
+        return ResponseEntity.ok().body(sentenceScoreList);
+    }
+
+    static double cosineSimilarity(float[] a, float[] b) {
+        double dot = 0, normA = 0, normB = 0;
+        for (int i = 0; i < a.length; i++) {
+            dot += a[i] * b[i];
+            normA += a[i] * a[i];
+            normB += b[i] * b[i];
+        }
+        return Math.round(dot / (Math.sqrt(normA) * Math.sqrt(normB)) * 1000) / 1000.0;
+    }
+}
 ```
+
+### Key Methods Used
+- `embeddingModel.embed(String)` — embeds a single input string into `float[768]`.
+- `embeddingModel.embed(List<String>)` — batches all four `POLICY_SENTENCES` in one Ollama request and returns `List<float[]>` in the exact input order.
+
+---
+
+## 4. Testing with `curl` & Swagger UI
+
+Start Ollama, launch `orderdesk` (`./mvnw spring-boot:run`), and test via Swagger UI (`http://localhost:8080/swagger-ui/index.html`) or `curl`:
+
+### 4.1 Inspect Embedding Dimensions (`/api/v1/embedding/embed`)
+
+```bash
+curl -G "http://localhost:8080/api/v1/embedding/embed" \
+  --data-urlencode "text=Can I return my shoes?"
+```
+
+**Sample Response:**
+```json
+{
+  "vector-dimensions": "768",
+  "vector-first_five": "[0.009801908, 0.036733013, -0.14798075, 0.0013313601, 0.017620461]"
+}
+```
+
+### 4.2 Rank Policy Sentences by Semantic Similarity (`/api/v1/embedding/similar`)
+
+```bash
+# Phrased without the word "return"
+curl -G "http://localhost:8080/api/v1/embedding/similar" \
+  --data-urlencode "q=How many days do I have to send back a jacket?"
+
+# Payment phrasing
+curl -G "http://localhost:8080/api/v1/embedding/similar" \
+  --data-urlencode "q=Can I pay in cash when the parcel arrives?"
+```
+
+**Sample Response:**
+```json
+[
+  { "sentence": "You can return most items within 10 days of delivery.", "score": 0.695 },
+  { "sentence": "Delivery is free for orders above INR 499.", "score": 0.421 },
+  { "sentence": "Electronics come with a 1-year manufacturer warranty.", "score": 0.419 },
+  { "sentence": "Cash on delivery is available for orders up to INR 5,000.", "score": 0.417 }
+]
+```
+
+*(Note: In a real application with many documents, you embed policy chunks once and store them in a `VectorStore` rather than re-embedding `POLICY_SENTENCES` on every request.)*
+
+---
+
+## 5. Session Notes & Q&A
+
+### Q: Why use `cosineSimilarity(float[] a, float[] b)` in `EmbeddingController`?
+
+An embedding model (`nomic-embed-text`) converts any text into a 768-number `float[]` vector representing its meaning as a direction in 768-dimensional space. `cosineSimilarity` measures how closely two vectors point in the **same direction**:
+
+$$\text{cosineSimilarity}(a, b) = \frac{a \cdot b}{\|a\|\|b\|} = \frac{\sum_{i=0}^{n-1} a_i b_i}{\sqrt{\sum_{i=0}^{n-1} a_i^2} \cdot \sqrt{\sum_{i=0}^{n-1} b_i^2}}$$
+
+1. **Part-by-part breakdown:**
+   - `dot += a[i] * b[i]`: Dot product — larger when both vectors have strong values in the same dimensions.
+   - `Math.sqrt(normA) * Math.sqrt(normB)`: Product of the two vector lengths (Euclidean norms). Dividing by this normalizes out vector magnitude so **only the angle/direction matters**.
+   - `Math.round(... * 1000) / 1000.0`: Rounds the score to 3 decimal places (e.g., `0.695`).
+2. **Why use cosine similarity (instead of keyword search or raw dot product)?**
+   - **Matches meaning without exact keywords:** *"How many days do I have to send back a jacket?"* still ranks *"You can return most items within 10 days of delivery."* highest (`0.695`).
+   - **Length-independent:** Because vectors are normalized, a short customer question can match a longer policy sentence fairly.
+   - **No Vector DB required for a few sentences:** For 4 policy sentences, 8 lines of plain Java make semantic ranking transparent without adding ChromaDB/pgvector yet (for large datasets, a `VectorStore` handles storage and similarity indexing).
+3. **Score range & caveat:** Ranges from `-1.0` (opposite) to `1.0` (identical meaning). A score like `0.695` is a **relative ranking metric**, not a percentage probability—always compare scores using the same embedding model and tune your relevance threshold on real queries.
+
+---
+
+## 6. Common Traps & Best Practices
+
+1. **Mixing Two Embedding Models:** Different models produce different vector dimensions and incompatible coordinate spaces (e.g., `nomic-embed-text` outputs `768` floats, OpenAI `text-embedding-3-small` outputs `1536`). Always embed stored documents and incoming queries with the **same** model, and re-embed stored documents whenever you change models.
+2. **Treating Cosine Scores as Probabilities:** `0.695` does **not** mean "69.5% likely to be right"—unrelated sentences in the example still scored ~`0.42`. Test similarity thresholds against your actual corpus and queries before dropping low matches.
+3. **Long Texts Lose Detail:** A single vector averages an entire input; long multi-topic pages dilute retrieval accuracy and get truncated past the model's token limit. Split documents into focused chunks before embedding.
+4. **Swapping Providers Without Changing Java Code:** Because [`EmbeddingController`](src/main/java/com/maahi/com/orderdesk/controller/EmbeddingController.java) depends only on `EmbeddingModel`, switching from Ollama to OpenAI only requires changing the starter dependency and properties—zero controller changes (aside from re-indexing any stored vectors).
+5. **Local Privacy:** With Ollama, both the raw text and generated vectors stay completely on your local machine.
+
+---
+
+## 7. References
+
+- [HowToDoInJava: Spring AI EmbeddingModel: Vector Embedding Example](https://howtodoinjava.com/spring-ai/vector-embedding-example/)
+- [Spring AI Reference: Embeddings Model API](https://docs.spring.io/spring-ai/reference/api/embeddings.html)
+- [Spring AI Reference: Ollama Embeddings](https://docs.spring.io/spring-ai/reference/api/embeddings/ollama-embeddings.html)
+- [Ollama Library: `nomic-embed-text`](https://ollama.com/library/nomic-embed-text)

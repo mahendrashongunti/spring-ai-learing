@@ -4,6 +4,10 @@ spring:
   ai:
     ollama:
       base-url: http://localhost:11434
+      ## Embedding model for RAG (ollama pull nomic-embed-text)
+      embedding:
+        options:
+          model: nomic-embed-text
       chat:
         options:
           model: qwen2.5:3b
@@ -11,13 +15,6 @@ spring:
     chat:
       retry:
         max-attempts: 1
-    session:
-      repository:
-        jdbc:
-          initialize-schema: always
-  datasource:
-    url: jdbc:h2:file:./data/orderdesk-session
-
 logging:
   level:
     org:
