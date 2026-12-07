@@ -10,6 +10,7 @@ This repository (`spring-ai-learning`) maintains standalone, snapshot copies of 
   4. `spring-ai-structured-output-guide/` — Spring AI Structured Output: Records, Lists, Maps & Native JSON.
   5. `spring-ai-streaming-sse-guide/` — Spring AI Streaming Responses with Server-Sent Events.
   6. `spring-ai-chat-memory-guide/` — Spring AI Chat Memory: Keep Conversation History.
+  7. `spring-ai-session-memory-guide/` — Spring AI Session Memory.
 
 ## Tutorial Session Lifecycle (For All AI Agents)
 
