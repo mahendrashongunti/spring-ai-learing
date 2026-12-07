@@ -1,53 +1,82 @@
-# Spring AI `EmbeddingModel`: Vector Embedding Example (`OrderDesk`)
+# Spring AI `VectorStore`: `SimpleVectorStore` & ChromaDB Guide (`OrderDesk`)
 
-- **Tutorial Reference:** [HowToDoInJava — Spring AI EmbeddingModel: Vector Embedding Example](https://howtodoinjava.com/spring-ai/vector-embedding-example/)
-- **Official Spring AI Docs:** [Embeddings Model API](https://docs.spring.io/spring-ai/reference/api/embeddings.html) · [Ollama Embeddings](https://docs.spring.io/spring-ai/reference/api/embeddings/ollama-embeddings.html)
+- **Tutorial Reference:** [HowToDoInJava — Spring AI VectorStore Example: SimpleVectorStore and ChromaDB](https://howtodoinjava.com/spring-ai/vector-store-example/)
+- **Official Spring AI Docs:** [Vector Databases API](https://docs.spring.io/spring-ai/reference/api/vectordbs.html) · [Chroma Vector Store](https://docs.spring.io/spring-ai/reference/api/vectordbs/chroma.html)
 - **Prerequisites & Earlier Sessions:**
   - Base setup (Maven, Ollama `qwen2.5:3b`, `application.yaml`, Swagger UI): [`getting-started-withs-spring-ai-ollama-app/readme.md`](../getting-started-withs-spring-ai-ollama-app/readme.md)
   - `ChatClient` fluent API (`supportClient`, `summaryClient`): [`spring-ai-chat-api-fluent-guide/readme.md`](../spring-ai-chat-api-fluent-guide/readme.md)
   - System prompts, `.st` templates, and few-shot evaluation: [`spring-ai-prompts-guide/readme.md`](../spring-ai-prompts-guide/readme.md)
   - Structured output (`BeanOutputConverter`, records, lists, maps): [`spring-ai-structured-output-guide/readme.md`](../spring-ai-structured-output-guide/readme.md)
   - Streaming responses with Server-Sent Events: [`spring-ai-streaming-sse-guide/readme.md`](../spring-ai-streaming-sse-guide/readme.md)
+  - Vector embeddings (`EmbeddingModel`, `nomic-embed-text`, cosine similarity): [`spring-ai-vector-embedding-guide/readme.md`](../spring-ai-vector-embedding-guide/readme.md)
 
 ---
 
-## 1. What Does an Embedding Represent?
+## 1. What Does a `VectorStore` Do?
 
-An **embedding model** converts input text into a fixed-length array of floating-point numbers (`float[]` in Spring AI). With `nomic-embed-text`, **every text**—whether 4 words or 200 words—produces a **768-dimensional vector**.
+Instead of re-embedding every policy sentence on every HTTP request (as in `EmbeddingController`), a **`VectorStore`** embeds documents **once** during ingestion and stores three things together:
+1. **Text content** (`Document`) — the chunk of knowledge (for example, a Markdown policy section).
+2. **Metadata** — structured key-value pairs (such as `topic=returns`, `source=returns.md`, `title=Return window`) used for SQL-like filtering (`WHERE`-style expressions).
+3. **Embedding vector** — the `float[]` produced by `EmbeddingModel` (`nomic-embed-text` -> 768 floats).
 
-- Individual coordinates have no standalone human meaning; the vector works as a **coordinate / direction in 768D semantic space**.
-- Texts with similar meaning tend to point in similar directions, letting you rank candidate policies even when a customer's question uses completely different words from the stored policy (e.g., *"send back a jacket"* matching *"You can return most items within 10 days of delivery."*).
+When a query arrives, `VectorStore.similaritySearch(SearchRequest)` embeds the query with the same `EmbeddingModel`, applies any metadata filter expression, ranks candidate documents by vector similarity, and filters by `topK` and `similarityThreshold`.
 
 ```text
-Question: "How many days do I have to send back a jacket?"
-   │
-   ▼ embeddingModel.embed(question)  ──► float[768] (qVec)
-                                             │
-   ┌─────────────────────────────────────────┼─────────────────────────────────────────┐
-   ▼                                         ▼                                         ▼
-"return within 10 days" (pVec0)     "free above INR 499" (pVec1)             "1-year warranty" (pVec2)
-   cosine = 0.695 (Top Match)          cosine = 0.421                           cosine = 0.419
+Ingestion (once / on update):
+  policies/*.md ─► MarkdownDocumentReader ─► Prepend title + TokenTextSplitter
+        ─► VectorStore.delete("topic == '...'") ─► VectorStore.add(chunks)
+                                                        │ (embeds via nomic-embed-text)
+                                                        ▼
+                                       SimpleVectorStore (./data/simple_vectore_store.json)
+                                       or external DB (e.g., ChromaDB / PgVector)
+
+Search (per user request):
+  GET /api/v1/policy/search?q=...&top=4&threshold=0.0&topic=...
+        ─► SearchRequest + FilterExpressionBuilder ─► VectorStore.similaritySearch(...)
+                                                        ▼
+                                           List<SearchHit(score, topic, text)>
 ```
+
+### Key Spring AI `VectorStore` Terms & Methods
+- **`Document`**: Holds `id`, `text`, `metadata`, and (on search results) retrieval `score`.
+- **`topK`**: Maximum number of nearest documents to return.
+- **`similarityThreshold`**: Minimum score (`0.0` to `1.0`) a result must meet; candidates below it are dropped.
+- **Main `VectorStore` methods**:
+  - `add(List<Document>)` — embeds and stores documents.
+  - `delete(String filterExpression)` / `delete(List<String> idList)` — deletes old chunks before re-ingesting.
+  - `similaritySearch(SearchRequest)` — embeds the query and retrieves matching documents.
 
 ---
 
-## 2. Pulling the Embedding Model & Configuring `OrderDesk`
+## 2. Dependencies & Configuration (`SimpleVectorStore`)
 
-Chat models (`qwen2.5:3b`) are trained to generate text, whereas embedding models (`nomic-embed-text`) are trained to map text meaning into vector space (and are much smaller/faster: ~274 MB vs. ~1.9 GB).
+### 2.1 Maven Dependencies ([`pom.xml`](pom.xml#L43-L54))
 
-### 2.1 Pull `nomic-embed-text` in Ollama
+Add the Markdown document reader and core vector store modules (versions are managed by `spring-ai-bom` `2.1.0`):
 
-```bash
-ollama pull nomic-embed-text
-ollama list
+```xml
+<dependency>
+    <groupId>org.springframework.ai</groupId>
+    <artifactId>spring-ai-markdown-document-reader</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.springframework.ai</groupId>
+    <artifactId>spring-ai-vector-store</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.springframework.ai</groupId>
+    <artifactId>spring-ai-starter-model-ollama</artifactId>
+</dependency>
 ```
 
-### 2.2 Configure `application.yaml`
+### 2.2 Application Properties ([`application.yaml`](src/main/resources/application.yaml))
 
-`spring-ai-starter-model-ollama` in [`pom.xml`](pom.xml#L44-L47) auto-configures an `OllamaEmbeddingModel` bean implementing Spring AI's `EmbeddingModel` interface. In [`application.yaml`](src/main/resources/application.yaml#L4-L14), set `spring.ai.ollama.embedding.options.model` explicitly alongside the chat model:
+Ensure Ollama has `nomic-embed-text` pulled (`ollama pull nomic-embed-text`), then configure both the embedding model and the vector store type:
 
 ```yaml
 spring:
+  application:
+    name: orderdesk
   ai:
     ollama:
       base-url: http://localhost:11434
@@ -59,168 +88,237 @@ spring:
         options:
           model: qwen2.5:3b
           temperature: 0.2
+    chat:
+      retry:
+        max-attempts: 1
+    vectorstore:
+      type: simple
 ```
 
-> **Important:** Without `spring.ai.ollama.embedding.options.model: nomic-embed-text`, Spring AI defaults to `mxbai-embed-large` and fails with an HTTP `404` from Ollama if that model hasn't been pulled.
+Setting `spring.ai.vectorstore.type: simple` activates [`SimpleVectorStoreConfig`](src/main/java/com/maahi/com/orderdesk/ai/vectorstore/SimpleVectorStoreConfig.java) while keeping database-specific Spring AI vector store auto-configurations disabled.
+
+### 2.3 Policy Knowledge Base (`src/main/resources/policies/`)
+
+OrderDesk stores 4 policy Markdown files (16 `##` sections total):
+- [`payments.md`](src/main/resources/policies/payments.md) — Payment methods, Cash on delivery, EMI, Failed payments
+- [`returns.md`](src/main/resources/policies/returns.md) — Return window, Damaged or wrong items, Items you cannot return, Refunds
+- [`shipping.md`](src/main/resources/policies/shipping.md) — Where we deliver, Delivery time, Delivery charges, Express delivery
+- [`warranty.md`](src/main/resources/policies/warranty.md) — Standard warranty, OrderDesk Care, What the warranty does not cover, How to claim
 
 ---
 
-## 3. Generating & Comparing Vectors (`EmbeddingController`)
+## 3. Implementation in `OrderDesk`
 
-[`EmbeddingController`](src/main/java/com/maahi/com/orderdesk/controller/EmbeddingController.java) injects `EmbeddingModel` directly (provider-agnostic interface) and exposes two endpoints under `/api/v1/embedding`:
+### 3.1 `SimpleVectorStoreConfig`
+
+[`SimpleVectorStoreConfig`](src/main/java/com/maahi/com/orderdesk/ai/vectorstore/SimpleVectorStoreConfig.java) creates an in-memory `SimpleVectorStore` backed by `./data/simple_vectore_store.json` so vectors survive restarts:
 
 ```java
-package com.maahi.com.orderdesk.controller;
+@Configuration
+@ConditionalOnProperty(name = "spring.ai.vectorstore.type", havingValue = "simple")
+public class SimpleVectorStoreConfig {
+    public static final File STORE_FILE = new File("./data/simple_vectore_store.json");
 
-import org.springframework.ai.embedding.EmbeddingModel;
-import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RequestParam;
-import org.springframework.web.bind.annotation.RestController;
-
-import java.util.Arrays;
-import java.util.Comparator;
-import java.util.List;
-import java.util.Map;
-
-@RestController
-@RequestMapping("/api/v1/embedding")
-public class EmbeddingController {
-    private final EmbeddingModel embeddingModel;
-
-    public EmbeddingController(EmbeddingModel embeddingModel) {
-        this.embeddingModel = embeddingModel;
-    }
-
-    @GetMapping("/embed")
-    public ResponseEntity<Map<String, String>> getVectorsForAText(@RequestParam String text) {
-        float[] vector = embeddingModel.embed(text);
-        return ResponseEntity.ok()
-                .body(Map.of(
-                        "vector-dimensions",
-                        String.valueOf(vector.length),
-                        "vector-first_five",
-                        Arrays.toString(Arrays.copyOf(vector, 5))));
-    }
-
-    public record SentenceScore(String sentence, double score) {}
-
-    static final List<String> POLICY_SENTENCES = List.of(
-            "You can return most items within 10 days of delivery.",
-            "Delivery is free for orders above INR 499.",
-            "Electronics come with a 1-year manufacturer warranty.",
-            "Cash on delivery is available for orders up to INR 5,000.");
-
-    @GetMapping("/similar")
-    public ResponseEntity<List<SentenceScore>> similar(@RequestParam("q") String question) {
-        float[] questionVector = embeddingModel.embed(question);
-        List<float[]> sentenceVectors = embeddingModel.embed(POLICY_SENTENCES);
-
-        List<SentenceScore> sentenceScoreList = POLICY_SENTENCES.stream()
-                .map(s -> new SentenceScore(
-                        s, cosineSimilarity(questionVector, sentenceVectors.get(POLICY_SENTENCES.indexOf(s)))))
-                .sorted(Comparator.comparingDouble(SentenceScore::score).reversed())
-                .toList();
-        return ResponseEntity.ok().body(sentenceScoreList);
-    }
-
-    static double cosineSimilarity(float[] a, float[] b) {
-        double dot = 0, normA = 0, normB = 0;
-        for (int i = 0; i < a.length; i++) {
-            dot += a[i] * b[i];
-            normA += a[i] * a[i];
-            normB += b[i] * b[i];
+    @Bean
+    SimpleVectorStore simpleVStore(EmbeddingModel embeddingModel) {
+        SimpleVectorStore store = SimpleVectorStore.builder(embeddingModel).build();
+        if (STORE_FILE.exists()) {
+            store.load(STORE_FILE);
         }
-        return Math.round(dot / (Math.sqrt(normA) * Math.sqrt(normB)) * 1000) / 1000.0;
+        return store;
     }
 }
 ```
 
-### Key Methods Used
-- `embeddingModel.embed(String)` — embeds a single input string into `float[768]`.
-- `embeddingModel.embed(List<String>)` — batches all four `POLICY_SENTENCES` in one Ollama request and returns `List<float[]>` in the exact input order.
+### 3.2 ETL Ingestion (`PolicyIngestionService` & `IngestController`)
+
+[`PolicyIngestionService`](src/main/java/com/maahi/com/orderdesk/ai/etl/service/PolicyIngestionService.java) implements an **Extract -> Transform -> Load** pipeline:
+
+1. **Extract**: Resolves `classpath:policies/*md`, attaches `topic` (filename without `.md`) and `source` metadata via `MarkdownDocumentReaderConfig`, and splits each `##` section into a `Document` using `MarkdownDocumentReader`.
+2. **Transform**:
+   - Prepends `d.getMetadata().get("title") + "\n"` to each section's text because `MarkdownDocumentReader` stores headings in metadata rather than body text, ensuring the heading is embedded too.
+   - Applies `TokenTextSplitter.builder().withChunkSize(300).build()` so larger sections stay within embedding model token limits.
+3. **Load**: Deletes existing chunks per topic (`simpleVStore.delete("topic == '" + topic + "'")`) to keep re-ingestion idempotent, calls `simpleVStore.add(chunks)`, and persists to `./data/simple_vectore_store.json`.
+
+[`IngestController`](src/main/java/com/maahi/com/orderdesk/controller/IngestController.java) exposes the trigger endpoint:
+
+- **`POST /api/v1/ingest/policy`** -> returns `IngestResult(files, sections, chunks, millis)`.
+
+### 3.3 Semantic Search & Metadata Filtering (`PolicySearchController`)
+
+[`PolicySearchController`](src/main/java/com/maahi/com/orderdesk/controller/PolicySearchController.java) exposes **`GET /api/v1/policy/search`**:
+
+```java
+@GetMapping("/search")
+ResponseEntity<List<SearchHit>> search(
+        @RequestParam("q") String question,
+        @RequestParam(value = "top", defaultValue = "4") int topK,
+        @RequestParam(defaultValue = "0.0") double threshold,
+        @RequestParam(required = false) String topic)
+```
+
+Key design details:
+- Uses `FilterExpressionBuilder().eq("topic", topic).build()` instead of string concatenation so user input can never alter filter syntax (preventing filter-injection bugs like `warranty' || topic != 'x`).
+- Uses `SearchRequest.builder().query(question).topK(topK).similarityThreshold(threshold).filterExpression(expression).build()`.
+- Calls `vectorStore.similaritySearch(searchRequest)` and rounds scores to 3 decimal places (`SearchHit(score, topic, text)`).
 
 ---
 
 ## 4. Testing with `curl` & Swagger UI
 
-Start Ollama, launch `orderdesk` (`./mvnw spring-boot:run`), and test via Swagger UI (`http://localhost:8080/swagger-ui/index.html`) or `curl`:
+Start Ollama, launch the application (`./mvnw spring-boot:run`), and open Swagger UI at `http://localhost:8080/swagger-ui/index.html` or run `curl`:
 
-### 4.1 Inspect Embedding Dimensions (`/api/v1/embedding/embed`)
+### 4.1 Ingest Policy Documents
 
 ```bash
-curl -G "http://localhost:8080/api/v1/embedding/embed" \
-  --data-urlencode "text=Can I return my shoes?"
+curl -X POST http://localhost:8080/api/v1/ingest/policy
 ```
 
 **Sample Response:**
 ```json
 {
-  "vector-dimensions": "768",
-  "vector-first_five": "[0.009801908, 0.036733013, -0.14798075, 0.0013313601, 0.017620461]"
+  "files": 4,
+  "sections": 16,
+  "chunks": 16,
+  "millis": 3127
 }
 ```
 
-### 4.2 Rank Policy Sentences by Semantic Similarity (`/api/v1/embedding/similar`)
+Calling `POST /api/v1/ingest/policy` a second time still leaves 16 chunks in `./data/simple_vectore_store.json` because old chunks for each `topic` are deleted before re-adding.
+
+### 4.2 Semantic Search (Without Exact Keywords)
 
 ```bash
-# Phrased without the word "return"
-curl -G "http://localhost:8080/api/v1/embedding/similar" \
-  --data-urlencode "q=How many days do I have to send back a jacket?"
-
-# Payment phrasing
-curl -G "http://localhost:8080/api/v1/embedding/similar" \
-  --data-urlencode "q=Can I pay in cash when the parcel arrives?"
+curl -G "http://localhost:8080/api/v1/policy/search" \
+  --data-urlencode "q=How many days do I have to send back a jacket?" \
+  --data-urlencode "top=3"
 ```
 
 **Sample Response:**
 ```json
 [
-  { "sentence": "You can return most items within 10 days of delivery.", "score": 0.695 },
-  { "sentence": "Delivery is free for orders above INR 499.", "score": 0.421 },
-  { "sentence": "Electronics come with a 1-year manufacturer warranty.", "score": 0.419 },
-  { "sentence": "Cash on delivery is available for orders up to INR 5,000.", "score": 0.417 }
+  {
+    "score": 0.667,
+    "topic": "returns",
+    "text": "Return window\nYou can return most items within 10 days of delivery. The item must be unused and in its original box with all tags."
+  },
+  {
+    "score": 0.644,
+    "topic": "returns",
+    "text": "Refunds\nRefunds go back to the original payment method within 5 to 7 working days after we receive the item. If you choose store credit instead, it is added to your OrderDesk wallet at once."
+  },
+  {
+    "score": 0.607,
+    "topic": "returns",
+    "text": "Damaged or wrong items\nIf an item arrives damaged or is not what you ordered, report it within 48 hours of delivery. Upload a photo of the item and the parcel on the order page. We send a replacement or give a full refund, and you do not pay for the return pickup."
+  }
 ]
 ```
 
-*(Note: In a real application with many documents, you embed policy chunks once and store them in a `VectorStore` rather than re-embedding `POLICY_SENTENCES` on every request.)*
+### 4.3 Filter by Metadata (`topic`)
+
+```bash
+curl -G "http://localhost:8080/api/v1/policy/search" \
+  --data-urlencode "q=How long does it take?" \
+  --data-urlencode "topic=warranty"
+```
+
+Returns only sections where metadata `topic == 'warranty'` (avoiding unrelated delivery or refund timelines).
+
+### 4.4 Filter Out Irrelevant Queries with `threshold`
+
+```bash
+curl -G "http://localhost:8080/api/v1/policy/search" \
+  --data-urlencode "q=Do you sell pizza?" \
+  --data-urlencode "threshold=0.5"
+```
+
+Returns `[]` because no stored policy chunk reaches a `0.5` similarity score.
 
 ---
 
-## 5. Session Notes & Q&A
+## 5. Switching to ChromaDB (Reference Guide)
 
-### Q: Why use `cosineSimilarity(float[] a, float[] b)` in `EmbeddingController`?
+`SimpleVectorStore` holds all vectors in process memory and persists to a local JSON file—great for learning and single-instance tests, but **not** suited for large datasets or multiple app instances. Moving to an external vector database like **ChromaDB** keeps your search and ingestion logic behind the same `VectorStore` interface.
 
-An embedding model (`nomic-embed-text`) converts any text into a 768-number `float[]` vector representing its meaning as a direction in 768-dimensional space. `cosineSimilarity` measures how closely two vectors point in the **same direction**:
+> **Code Note for `OrderDesk`:** In the current `SimpleVectorStore` sandbox, [`PolicyIngestionService`](src/main/java/com/maahi/com/orderdesk/ai/etl/service/PolicyIngestionService.java) and [`PolicySearchController`](src/main/java/com/maahi/com/orderdesk/controller/PolicySearchController.java) inject `@Qualifier("simpleVStore")`. To run the same classes against ChromaDB (or PgVector), inject the `VectorStore` interface **without** `@Qualifier("simpleVStore")`, and guard file saving with `if (vectorStore instanceof SimpleVectorStore simple) { ... }`.
 
-$$\text{cosineSimilarity}(a, b) = \frac{a \cdot b}{\|a\|\|b\|} = \frac{\sum_{i=0}^{n-1} a_i b_i}{\sqrt{\sum_{i=0}^{n-1} a_i^2} \cdot \sqrt{\sum_{i=0}^{n-1} b_i^2}}$$
+### 5.1 Start ChromaDB in Docker
 
-1. **Part-by-part breakdown:**
-   - `dot += a[i] * b[i]`: Dot product — larger when both vectors have strong values in the same dimensions.
-   - `Math.sqrt(normA) * Math.sqrt(normB)`: Product of the two vector lengths (Euclidean norms). Dividing by this normalizes out vector magnitude so **only the angle/direction matters**.
-   - `Math.round(... * 1000) / 1000.0`: Rounds the score to 3 decimal places (e.g., `0.695`).
-2. **Why use cosine similarity (instead of keyword search or raw dot product)?**
-   - **Matches meaning without exact keywords:** *"How many days do I have to send back a jacket?"* still ranks *"You can return most items within 10 days of delivery."* highest (`0.695`).
-   - **Length-independent:** Because vectors are normalized, a short customer question can match a longer policy sentence fairly.
-   - **No Vector DB required for a few sentences:** For 4 policy sentences, 8 lines of plain Java make semantic ranking transparent without adding ChromaDB/pgvector yet (for large datasets, a `VectorStore` handles storage and similarity indexing).
-3. **Score range & caveat:** Ranges from `-1.0` (opposite) to `1.0` (identical meaning). A score like `0.695` is a **relative ranking metric**, not a percentage probability—always compare scores using the same embedding model and tune your relevance threshold on real queries.
+```bash
+docker run -d --name chroma -p 8000:8000 -v ./chroma-data:/data chromadb/chroma
+curl http://localhost:8000/api/v2/version
+```
+
+- `-v ./chroma-data:/data` ensures collections persist on disk across `docker rm` / container upgrades.
+
+### 5.2 Add the Chroma Starter Dependency
+
+```xml
+<dependency>
+    <groupId>org.springframework.ai</groupId>
+    <artifactId>spring-ai-starter-vector-store-chroma</artifactId>
+</dependency>
+```
+
+### 5.3 Add a `chroma` Spring Profile (`src/main/resources/application-chroma.yaml`)
+
+```yaml
+spring:
+  ai:
+    vectorstore:
+      type: chroma
+      chroma:
+        client:
+          host: http://localhost
+          port: 8000
+        collection-name: orderdesk_policies
+        initialize-schema: true
+```
+
+- `spring.ai.vectorstore.type: chroma` enables `ChromaVectorStore` auto-configuration and disables [`SimpleVectorStoreConfig`](src/main/java/com/maahi/com/orderdesk/ai/vectorstore/SimpleVectorStoreConfig.java).
+- `initialize-schema: true` allows Spring AI to create the `orderdesk_policies` collection automatically if missing (off by default).
+
+### 5.4 Run & Inspect ChromaDB Collections
+
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.profiles=chroma
+```
+
+Spring AI does **not** use Chroma's `default_tenant` / `default_database` by default—it creates `SpringAiTenant` and `SpringAiDatabase` (customizable via `spring.ai.vectorstore.chroma.tenant-name` and `database-name`). Inspect collections via Chroma's REST API:
+
+```bash
+curl http://localhost:8000/api/v2/tenants/SpringAiTenant/databases/SpringAiDatabase/collections
+```
+
+The collection shows dimension `768` (matching `nomic-embed-text`) and distance metric `hnsw:space: cosine`.
+
+### 5.5 `SimpleVectorStore` vs. ChromaDB at a Glance
+
+| Aspect | `SimpleVectorStore` | `ChromaVectorStore` |
+| --- | --- | --- |
+| Storage | In-memory `Map` + local JSON file | External Chroma server (`:8000`) + HNSW index |
+| Shared across app instances | No | Yes |
+| Persistence | Manual `save()` / `load()` | Automatic in Chroma data volume |
+| Embedding computation | Local `EmbeddingModel` (`OllamaEmbeddingModel`) | Still computed by Spring AI `EmbeddingModel` |
+| Best use case | Local dev, unit tests, small datasets | Persistent multi-instance / larger RAG workloads |
 
 ---
 
 ## 6. Common Traps & Best Practices
 
-1. **Mixing Two Embedding Models:** Different models produce different vector dimensions and incompatible coordinate spaces (e.g., `nomic-embed-text` outputs `768` floats, OpenAI `text-embedding-3-small` outputs `1536`). Always embed stored documents and incoming queries with the **same** model, and re-embed stored documents whenever you change models.
-2. **Treating Cosine Scores as Probabilities:** `0.695` does **not** mean "69.5% likely to be right"—unrelated sentences in the example still scored ~`0.42`. Test similarity thresholds against your actual corpus and queries before dropping low matches.
-3. **Long Texts Lose Detail:** A single vector averages an entire input; long multi-topic pages dilute retrieval accuracy and get truncated past the model's token limit. Split documents into focused chunks before embedding.
-4. **Swapping Providers Without Changing Java Code:** Because [`EmbeddingController`](src/main/java/com/maahi/com/orderdesk/controller/EmbeddingController.java) depends only on `EmbeddingModel`, switching from Ollama to OpenAI only requires changing the starter dependency and properties—zero controller changes (aside from re-indexing any stored vectors).
-5. **Local Privacy:** With Ollama, both the raw text and generated vectors stay completely on your local machine.
+1. **Embedding Model Changes Break Existing Collections (`768` vs `384`):** Vector stores lock a collection's dimension on first insert (`768` for `nomic-embed-text`). Switching to another model (like `all-minilm`, `384` dims) throws `400 Bad Request: Collection expecting embedding with dimension of 768, got 384`. Use a fresh `collection-name` (or wipe and re-ingest all documents).
+2. **Never Concatenate User Input into Filter Strings:** Use `FilterExpressionBuilder` for user-supplied parameters (`topic`), never raw strings like `"topic == '" + userInput + "'"` (vulnerable to filter injection).
+3. **Chroma Must Be Running Before App Startup:** `ChromaVectorStore` checks/initializes the collection on startup; if Chroma is stopped, startup fails with `Connection refused: localhost/127.0.0.1:8000`.
+4. **Looking in the Wrong Chroma Tenant/Database:** Chroma CLI/tools inspect `default_tenant`/`default_database`, whereas Spring AI writes to `SpringAiTenant`/`SpringAiDatabase` unless overridden.
+5. **Re-tune `similarityThreshold` When Changing Stores or Models:** Different stores and distance metrics can normalize scores differently; test known hits and non-matches (such as *"Do you sell pizza?"*) after switching stores.
+6. **Keep `./data/` Out of Git:** Generated files such as `./data/simple_vectore_store.json` should stay in `.gitignore` rather than being committed.
 
 ---
 
 ## 7. References
 
-- [HowToDoInJava: Spring AI EmbeddingModel: Vector Embedding Example](https://howtodoinjava.com/spring-ai/vector-embedding-example/)
-- [Spring AI Reference: Embeddings Model API](https://docs.spring.io/spring-ai/reference/api/embeddings.html)
-- [Spring AI Reference: Ollama Embeddings](https://docs.spring.io/spring-ai/reference/api/embeddings/ollama-embeddings.html)
-- [Ollama Library: `nomic-embed-text`](https://ollama.com/library/nomic-embed-text)
+- [HowToDoInJava: Spring AI VectorStore Example: SimpleVectorStore and ChromaDB](https://howtodoinjava.com/spring-ai/vector-store-example/)
+- [Spring AI Reference: Vector Databases](https://docs.spring.io/spring-ai/reference/api/vectordbs.html)
+- [Spring AI Reference: Chroma](https://docs.spring.io/spring-ai/reference/api/vectordbs/chroma.html)
+- [Chroma Documentation](https://docs.trychroma.com/)

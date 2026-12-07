@@ -11,6 +11,7 @@
   - `../spring-ai-chat-memory-guide/`
   - `../spring-ai-session-memory-guide/`
   - `../spring-ai-vector-embedding-guide/`
+  - `../spring-ai-vector-store-guide/`
 - When referencing prerequisite/base setup from an earlier tutorial, link to its archived directory (e.g., `../getting-started-withs-spring-ai-ollama-app/readme.md`).
 
 ---

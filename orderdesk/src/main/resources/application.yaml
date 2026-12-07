@@ -15,6 +15,9 @@ spring:
     chat:
       retry:
         max-attempts: 1
+    vectorstore:
+      type: simple
+#  spring.ai.vectorstore.type"
 logging:
   level:
     org:
