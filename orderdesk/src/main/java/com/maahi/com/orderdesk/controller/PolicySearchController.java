@@ -6,7 +6,6 @@ import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.ai.vectorstore.filter.Filter;
 import org.springframework.ai.vectorstore.filter.FilterExpressionBuilder;
-import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -21,7 +20,7 @@ import java.util.Objects;
 public class PolicySearchController {
     private final VectorStore vectorStore;
 
-    public PolicySearchController(@Qualifier("simpleVStore") VectorStore vectorStore) {
+    public PolicySearchController(VectorStore vectorStore) {
         this.vectorStore = vectorStore;
     }
 

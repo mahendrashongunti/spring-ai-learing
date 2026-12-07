@@ -9,7 +9,7 @@ import org.springframework.ai.reader.markdown.MarkdownDocumentReader;
 import org.springframework.ai.reader.markdown.config.MarkdownDocumentReaderConfig;
 import org.springframework.ai.transformer.splitter.TokenTextSplitter;
 import org.springframework.ai.vectorstore.SimpleVectorStore;
-import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.stereotype.Service;
@@ -22,12 +22,12 @@ import java.util.Objects;
 @Service
 public class PolicyIngestionService {
     public static final String FILE_EXTENSION = ".md";
-    private final SimpleVectorStore simpleVStore;
+    private final VectorStore vectorStore;
     private final Logger log = LoggerFactory.getLogger(PolicyIngestionService.class);
     private static final String POLICY_FILE_PATH_PATTERN = "classpath:policies/*md";
 
-    public PolicyIngestionService(@Qualifier("simpleVStore") SimpleVectorStore simpleVStore) {
-        this.simpleVStore = simpleVStore;
+    public PolicyIngestionService(VectorStore vectorStore) {
+        this.vectorStore = vectorStore;
     }
 
     public record IngestResult(int files, int sections, int chunks, long millis) {}
@@ -51,9 +51,11 @@ public class PolicyIngestionService {
     }
 
     private void saveChucksToSimpleVectorStore(List<Document> chunks) {
-        simpleVStore.add(chunks);
-        SimpleVectorStoreConfig.STORE_FILE.getParentFile().mkdirs();
-        simpleVStore.save(SimpleVectorStoreConfig.STORE_FILE);
+        vectorStore.add(chunks);
+        if (vectorStore instanceof SimpleVectorStore simple) {
+            SimpleVectorStoreConfig.STORE_FILE.getParentFile().mkdirs();
+            simple.save(SimpleVectorStoreConfig.STORE_FILE);
+        }
     }
 
     private static @NonNull List<Document> createChunks(List<Document> documentList) {
@@ -65,7 +67,7 @@ public class PolicyIngestionService {
     private void deleteOldChuckForEachFile(Resource[] resourcesFiles) {
         for (Resource resourceFile : resourcesFiles) {
             String topic = getTopic(resourceFile);
-            simpleVStore.delete("topic == '" + topic + "'");
+            vectorStore.delete("topic == '" + topic + "'");
         }
     }
 
