@@ -1,0 +1,25 @@
+spring:
+  application:
+    name: orderdesk
+  ai:
+    ollama:
+      base-url: http://localhost:11434
+      ## Embedding model for RAG (ollama pull nomic-embed-text)
+      embedding:
+        options:
+          model: nomic-embed-text
+      chat:
+        options:
+          model: qwen2.5:3b
+          temperature: 0.2
+    chat:
+      retry:
+        max-attempts: 1
+logging:
+  level:
+    org:
+      springframework:
+        ai:
+          chat:
+            client:
+              advisor: DEBUG
