@@ -9,14 +9,14 @@ spring:
           model: qwen2.5:3b
           temperature: 0.2
     chat:
-      memory:
-        repository:
-          jdbc:
-            initialize-schema: always
       retry:
         max-attempts: 1
+    session:
+      repository:
+        jdbc:
+          initialize-schema: always
   datasource:
-    url: jdbc:hsqldb:file:./data/orderdesk
+    url: jdbc:h2:file:./data/orderdesk-session
 
 logging:
   level:
