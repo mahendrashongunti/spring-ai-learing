@@ -48,3 +48,4 @@ This feature set lets you implement common use cases, such as *"Q&A over your do
 6. [Spring AI Chat Memory: Keep Conversation History](./spring-ai-chat-memory-guide/readme.md)
 7. [Spring AI Session Memory](./spring-ai-session-memory-guide/readme.md)
 8. [Spring AI EmbeddingModel: Vector Embedding Example](./spring-ai-vector-embedding-guide/readme.md)
+9. [Spring AI Vector Store: SimpleVectorStore and ChromaDB](./spring-ai-vector-store-guide/readme.md)

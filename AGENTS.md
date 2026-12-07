@@ -12,6 +12,7 @@ This repository (`spring-ai-learning`) maintains standalone, snapshot copies of 
   6. `spring-ai-chat-memory-guide/` — Spring AI Chat Memory: Keep Conversation History.
   7. `spring-ai-session-memory-guide/` — Spring AI Session Memory.
   8. `spring-ai-vector-embedding-guide/` — Spring AI EmbeddingModel: Vector Embedding Example.
+  9. `spring-ai-vector-store-guide/` — Spring AI VectorStore: SimpleVectorStore and ChromaDB.
 
 ## Tutorial Session Lifecycle (For All AI Agents)
 
