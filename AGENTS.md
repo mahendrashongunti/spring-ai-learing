@@ -14,6 +14,7 @@ This repository (`spring-ai-learning`) maintains standalone, snapshot copies of 
   8. `spring-ai-vector-embedding-guide/` — Spring AI EmbeddingModel: Vector Embedding Example.
   9. `spring-ai-vector-store-guide/` — Spring AI VectorStore: SimpleVectorStore and ChromaDB.
   10. `spring-ai-pgvectorstore-guide/` — Spring AI PgVectorStore: PostgreSQL Vector Search.
+  11. `spring-ai-rag-advisors-guide/` — Spring AI RAG Advisors: QuestionAnswerAdvisor & RetrievalAugmentationAdvisor.
 
 ## Tutorial Session Lifecycle (For All AI Agents)
 

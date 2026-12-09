@@ -1,7 +1,7 @@
-# Spring AI `PgVectorStore`: PostgreSQL Vector Search (`OrderDesk`)
+# Spring AI RAG Advisors: `QuestionAnswerAdvisor` & `RetrievalAugmentationAdvisor` (`OrderDesk`)
 
-- **Tutorial Reference:** [HowToDoInJava — Spring AI PgVector Store Example: PostgreSQL Vector Search](https://howtodoinjava.com/spring-ai/spring-ai-pgvectorstore-example/)
-- **Official Spring AI Docs:** [PGvector Store Reference](https://docs.spring.io/spring-ai/reference/api/vectordbs/pgvector.html) · [Vector Databases API](https://docs.spring.io/spring-ai/reference/api/vectordbs.html)
+- **Tutorial Reference:** [HowToDoInJava — Spring AI RAG Advisors: QuestionAnswer and Modular RAG](https://howtodoinjava.com/spring-ai/spring-ai-rag-advisors/)
+- **Official Spring AI Docs:** [Retrieval Augmented Generation](https://docs.spring.io/spring-ai/reference/api/retrieval-augmented-generation.html) · [Advisors API](https://docs.spring.io/spring-ai/reference/api/advisors.html)
 - **Prerequisites & Earlier Sessions:**
   - Base setup (Maven, Ollama `qwen2.5:3b`, `application.yaml`, Swagger UI): [`getting-started-withs-spring-ai-ollama-app/readme.md`](../getting-started-withs-spring-ai-ollama-app/readme.md)
   - `ChatClient` fluent API (`supportClient`, `summaryClient`): [`spring-ai-chat-api-fluent-guide/readme.md`](../spring-ai-chat-api-fluent-guide/readme.md)
@@ -10,244 +10,286 @@
   - Streaming responses with Server-Sent Events: [`spring-ai-streaming-sse-guide/readme.md`](../spring-ai-streaming-sse-guide/readme.md)
   - Vector embeddings (`EmbeddingModel`, `nomic-embed-text`, cosine similarity): [`spring-ai-vector-embedding-guide/readme.md`](../spring-ai-vector-embedding-guide/readme.md)
   - `VectorStore`, `SimpleVectorStore`, ETL ingestion & metadata filtering: [`spring-ai-vector-store-guide/readme.md`](../spring-ai-vector-store-guide/readme.md)
+  - `PgVectorStore` PostgreSQL vector search & setup: [`spring-ai-pgvectorstore-guide/readme.md`](../spring-ai-pgvectorstore-guide/readme.md)
 
 ---
 
-## 1. What `pgvector` Adds to PostgreSQL
+## 1. How RAG Advisors Work in Spring AI
 
-The **`pgvector`** extension turns a regular PostgreSQL database into a persistent vector store alongside your relational data:
+`supportClient` in [`ChatClientConfig`](src/main/java/com/maahi/com/orderdesk/ai/chat/ChatClientConfig.java) only has delivery rules in its system prompt—it does **not** know OrderDesk's return, warranty, or payment policies. Asking `/api/v1/chat/ask?question=How many days do I have to return a jacket?` causes the LLM to hallucinate (e.g., *"30 days"* instead of the actual **10 days**).
 
-1. **`vector(n)` column type** — stores a fixed-length array of `n` floats (`vector(768)` for `nomic-embed-text`).
-2. **Distance operators** — `<=>` (cosine distance, default for text), `<->` (Euclidean / L2 distance), and `<#>` (negative inner product).
-   - Cosine distance is `0` for identical vectors; Spring AI converts distance back to a similarity **score** (`1 - distance`), so higher scores mean closer matches.
-3. **Vector indexes** — **HNSW** (recommended default: high recall, works on an empty table) and **IVFFlat** (faster build, needs training rows first).
+A **RAG Advisor** intercepts each `ChatClient` call and runs three stages automatically:
+1. **Retrieve:** Embeds the query (`nomic-embed-text`) and searches the configured `VectorStore` (`PgVectorStore` or `SimpleVectorStore`).
+2. **Augment:** Injects the matching policy sections (`Document`s) into the prompt alongside instructions to answer only from that context.
+3. **Generate:** Sends the augmented prompt to the chat model (`qwen2.5:3b`) and returns both the answer and advisor context (`ChatClientResponse`).
 
-Spring AI's `PgVectorStore` implements `VectorStore` on top of `JdbcTemplate`:
-- `add()` executes `INSERT ... ON CONFLICT (id) DO UPDATE`.
-- `delete("topic == '...'")` compiles filter expressions to PostgreSQL JSONPath queries on `metadata::jsonb`.
-- `similaritySearch()` queries `public.vector_store` ordered by `embedding <=> ?`.
+```text
+Customer Question
+   │
+   ├──► QuestionAnswerAdvisor
+   │       └─ Search VectorStore directly with raw question (topK=3, threshold=0.5)
+   │       └─ Inject {question_answer_context} template
+   │       └─ Save retrieved docs in context[RETRIEVED_DOCUMENTS]
+   │
+   └──► RetrievalAugmentationAdvisor (Modular RAG)
+           ├─ Pre-Retrieval: RewriteQueryTransformer (LLM condenses chatty query)
+           ├─ Retrieval: VectorStoreDocumentRetriever (topK=3, threshold=0.5)
+           └─ Augmentation: ContextualQueryAugmenter (allowEmptyContext=false)
+           └─ Save retrieved docs in context[DOCUMENT_CONTEXT]
+```
+
+### Advisor Comparison
+
+| Feature | `QuestionAnswerAdvisor` | `RetrievalAugmentationAdvisor` |
+| --- | --- | --- |
+| Maven artifact | `spring-ai-vector-store-advisor` | `spring-ai-rag` |
+| Setup style | Single opinionated advisor | Modular pipeline (transformers, retriever, augmenter) |
+| Query rewriting | No (searches raw user message) | Optional (e.g., `RewriteQueryTransformer`, `MultiQueryExpander`, `CompressionQueryTransformer`) |
+| Empty-context handling | Uses default advice text | Explicit (`ContextualQueryAugmenter.allowEmptyContext(false)`) |
+| Context key for sources | `QuestionAnswerAdvisor.RETRIEVED_DOCUMENTS` | `RetrievalAugmentationAdvisor.DOCUMENT_CONTEXT` |
+| Extra LLM call? | No | Yes (when `RewriteQueryTransformer` is enabled) |
 
 ---
 
-## 2. Local Setup: PostgreSQL 18 + `pgvector` (macOS Homebrew) & TablePro
+## 2. Maven Dependencies & Configuration
 
-Instead of Docker, this project runs PostgreSQL 18 + `pgvector` natively on macOS via Homebrew and inspects stored rows/schemas with **TablePro**. *(A Docker option is also included below for portability.)*
+### 2.1 Maven Dependencies ([`pom.xml`](pom.xml#L64-L71))
 
-> **Important Homebrew note:** The Homebrew `pgvector` bottle (`0.8.7`) is pre-built specifically for **`postgresql@18`** and **`postgresql@19`**. Installing `postgresql@18` ensures `brew install pgvector` works out of the box without compiling from source.
-
-### 2.1 Install PostgreSQL 18 and `pgvector`
-
-```bash
-brew update
-brew install postgresql@18 pgvector
-```
-
-Add `postgresql@18` binaries (`psql`, `pg_config`, etc.) to `~/.zshrc`:
-
-```bash
-echo 'export PATH="/opt/homebrew/opt/postgresql@18/bin:$PATH"' >> ~/.zshrc
-source ~/.zshrc
-psql --version
-```
-*(On Intel Macs, replace `/opt/homebrew` with `/usr/local`.)*
-
-### 2.2 Start PostgreSQL and Create the Database
-
-```bash
-brew services start postgresql@18
-brew services list
-```
-
-Connect via `psql postgres` and create the `orderdesk` role, `orderdesk` database, and enable the `vector` extension:
-
-```sql
-CREATE ROLE orderdesk WITH LOGIN SUPERUSER PASSWORD 'orderdesk';
-CREATE DATABASE orderdesk OWNER orderdesk;
-\c orderdesk
-CREATE EXTENSION IF NOT EXISTS vector;
-\dx
-```
-
-> **Note:** `CREATE EXTENSION IF NOT EXISTS vector;` requires superuser privileges (or must be created ahead of time by a superuser before Spring AI connects).
-
-### 2.3 Quick Sanity Check in `psql`
-
-```sql
-CREATE TEMP TABLE items (id bigserial PRIMARY KEY, embedding vector(3));
-INSERT INTO items (embedding) VALUES ('[1,2,3]'), ('[4,5,6]');
-SELECT id, embedding, embedding <=> '[1,2,3]' AS cosine_distance
-FROM items
-ORDER BY cosine_distance;
-```
-
-### 2.4 Alternative: Docker Setup
-
-```bash
-docker run -d --name pgvector -p 5432:5432 \
-  -e POSTGRES_USER=orderdesk \
-  -e POSTGRES_PASSWORD=orderdesk \
-  -e POSTGRES_DB=orderdesk \
-  pgvector/pgvector:pg17
-```
-
----
-
-## 3. Maven & Configuration Changes in `OrderDesk`
-
-### 3.1 Dependencies ([`pom.xml`](pom.xml#L47-L56))
-
-Add the Spring AI PgVector starter and PostgreSQL JDBC driver (versions managed by `spring-ai-bom` `2.1.0` and Spring Boot):
+Add both advisor modules (versions managed by `spring-ai-bom` `2.1.0`):
 
 ```xml
 <dependency>
     <groupId>org.springframework.ai</groupId>
-    <artifactId>spring-ai-starter-vector-store-pgvector</artifactId>
+    <artifactId>spring-ai-rag</artifactId>
 </dependency>
 <dependency>
-    <groupId>org.postgresql</groupId>
-    <artifactId>postgresql</artifactId>
-    <scope>runtime</scope>
+    <groupId>org.springframework.ai</groupId>
+    <artifactId>spring-ai-vector-store-advisor</artifactId>
 </dependency>
 ```
 
-### 3.2 Configuration ([`application.yaml`](src/main/resources/application.yaml))
+### 2.2 Vector Store & Observability ([`SimpleVectorStoreConfig`](src/main/java/com/maahi/com/orderdesk/ai/vectorstore/SimpleVectorStoreConfig.java))
 
-Configure PostgreSQL `datasource`, switch `spring.ai.vectorstore.type` to `pgvector`, and enable `JdbcTemplate` debug logging to inspect the generated SQL:
+Both advisors depend only on `VectorStore`. In this project:
+- When `spring.ai.vectorstore.type: pgvector` (default in [`application.yaml`](src/main/resources/application.yaml#L18-L24)), Spring AI auto-configures `PgVectorStore`.
+- When `spring.ai.vectorstore.type: simple`, [`SimpleVectorStoreConfig`](src/main/java/com/maahi/com/orderdesk/ai/vectorstore/SimpleVectorStoreConfig.java#L19-L28) builds `SimpleVectorStore` and wires Micrometer observability safely:
 
-```yaml
-spring:
-  application:
-    name: orderdesk
-  ai:
-    ollama:
-      base-url: http://localhost:11434
-      embedding:
-        options:
-          model: nomic-embed-text
-      chat:
-        options:
-          model: qwen2.5:3b
-          temperature: 0.2
-    chat:
-      retry:
-        max-attempts: 1
-    vectorstore:
-      type: pgvector
-      pgvector:
-        initialize-schema: true
-        dimensions: 768
-        distance-type: COSINE_DISTANCE
-        index-type: HNSW
-  datasource:
-    url: jdbc:postgresql://localhost:5432/orderdesk
-    username: orderdesk
-    password: orderdesk
-
-logging:
-  level:
-    org:
-      springframework:
-        jdbc:
-          core:
-            JdbcTemplate: DEBUG
-        ai:
-          chat:
-            client:
-              advisor: DEBUG
+```java
+@Bean
+VectorStore vectorStore(EmbeddingModel embeddingModel, ObjectProvider<ObservationRegistry> observationRegistry) {
+    SimpleVectorStore store = SimpleVectorStore.builder(embeddingModel)
+            .observationRegistry(observationRegistry.getIfUnique(() -> ObservationRegistry.NOOP))
+            .build();
+    if (STORE_FILE.exists()) {
+        store.load(STORE_FILE);
+    }
+    return store;
+}
 ```
 
-Key properties:
-- `spring.ai.vectorstore.type: pgvector` — enables `PgVectorStore` auto-configuration and disables [`SimpleVectorStoreConfig`](src/main/java/com/maahi/com/orderdesk/ai/vectorstore/SimpleVectorStoreConfig.java).
-- `initialize-schema: true` — creates `CREATE EXTENSION IF NOT EXISTS vector`, the `public.vector_store` table, and `spring_ai_vector_index` on startup (disabled by default).
-- `dimensions: 768` — must match `nomic-embed-text` (`768` floats).
+---
+
+## 3. Configuring Both RAG Advisors ([`RagConfig`](src/main/java/com/maahi/com/orderdesk/ai/rag/RagConfig.java))
+
+[`RagConfig`](src/main/java/com/maahi/com/orderdesk/ai/rag/RagConfig.java) defines two advisor beans so individual endpoints can opt in per request without forcing RAG onto greetings or non-policy endpoints:
+
+```java
+@Configuration
+public class RagConfig {
+
+    @Bean
+    QuestionAnswerAdvisor questionAnswerAdvisor(VectorStore vectorStore) {
+        return QuestionAnswerAdvisor.builder(vectorStore)
+                .searchRequest(
+                        SearchRequest.builder().topK(3).similarityThreshold(0.5).build())
+                .build();
+    }
+
+    @Bean
+    RetrievalAugmentationAdvisor retrievalAugmentationAdvisor(VectorStore vectorStore, ChatClient.Builder builder) {
+        return RetrievalAugmentationAdvisor.builder()
+                .queryTransformers(RewriteQueryTransformer.builder()
+                        .chatClientBuilder(builder.build().mutate())
+                        .build())
+                .documentRetriever(VectorStoreDocumentRetriever.builder()
+                        .vectorStore(vectorStore)
+                        .topK(3)
+                        .similarityThreshold(0.5)
+                        .build())
+                .queryAugmenter(ContextualQueryAugmenter.builder()
+                        .allowEmptyContext(false)
+                        .build())
+                .build();
+    }
+}
+```
+
+### Key Configuration Details
+- **`topK(3)` & `similarityThreshold(0.5)`**: Caps retrieved chunks at 3 and filters out unrelated sections (which typically score around `~0.42–0.48` with `nomic-embed-text`).
+- **`RewriteQueryTransformer`**: Uses a clean `ChatClient.Builder` (without `supportClient`'s store rules) to turn noisy customer messages (*"the size is wrong and my wife says the colour is ugly..."*) into focused search queries before embedding lookup.
+- **`ContextualQueryAugmenter.allowEmptyContext(false)`**: Prevents ungrounded answers when no chunks pass `similarityThreshold(0.5)` by prompting the model to inform the user it cannot answer.
 
 ---
 
-## 4. Code Portability Refactor (`VectorStore` Interface)
+## 4. `RagController` Endpoints (`/api/v1/rag-advisors`)
 
-To make ingestion and search work identically across `SimpleVectorStore` and `PgVectorStore`, the hardcoded `@Qualifier("simpleVStore")` injection was replaced with the portable `VectorStore` interface:
+[`RagController`](src/main/java/com/maahi/com/orderdesk/controller/RagController.java) exposes two endpoints under `/api/v1/rag-advisors`:
 
-1. **[`SimpleVectorStoreConfig`](src/main/java/com/maahi/com/orderdesk/ai/vectorstore/SimpleVectorStoreConfig.java#L17-L24):** Exposes the bean as `VectorStore` (still gated by `@ConditionalOnProperty(name = "spring.ai.vectorstore.type", havingValue = "simple")`).
-2. **[`PolicyIngestionService`](src/main/java/com/maahi/com/orderdesk/ai/etl/service/PolicyIngestionService.java#L29-L59):** Injects `VectorStore` and only writes `./data/simple_vectore_store.json` when `vectorStore instanceof SimpleVectorStore simple`.
-3. **[`PolicySearchController`](src/main/java/com/maahi/com/orderdesk/controller/PolicySearchController.java#L23-L25):** Injects `VectorStore` directly with no qualifier, so all `/api/v1/policy/search` filters and queries work unchanged against PostgreSQL.
+- **`GET /api/v1/rag-advisors/rag/qa?question=...`** — attaches `QuestionAnswerAdvisor` per request and extracts `QuestionAnswerAdvisor.RETRIEVED_DOCUMENTS`.
+- **`GET /api/v1/rag-advisors/rag/ra?question=...`** — attaches `RetrievalAugmentationAdvisor` per request and extracts `RetrievalAugmentationAdvisor.DOCUMENT_CONTEXT`.
+
+### Null-Safe & Type-Safe Extraction in `RagController`
+
+Instead of chaining raw getters or using an unchecked `(List<Document>)` cast:
+1. **Nested answer extraction (`Optional` chain):**
+   ```java
+   private static @Nullable String getAnswer(ChatClientResponse chatClientResponse) {
+       return Optional.ofNullable(chatClientResponse)
+               .map(ChatClientResponse::chatResponse)
+               .map(ChatResponse::getResult)
+               .map(Generation::getOutput)
+               .map(AbstractMessage::getText)
+               .orElse(null);
+   }
+   ```
+2. **Type-safe context extraction (`instanceof List<?>` + element cast):**
+   ```java
+   private static List<Document> extractDocuments(ChatClientResponse response, String contextKey) {
+       if (Optional.ofNullable(response)
+                       .map(ChatClientResponse::context)
+                       .orElseGet(Map::of)
+                       .get(contextKey)
+               instanceof List<?> rawList)
+           return rawList.stream()
+                   .filter(Document.class::isInstance)
+                   .map(Document.class::cast)
+                   .toList();
+       return List.of();
+   }
+   ```
 
 ---
 
-## 5. Testing, SQL Inspection & TablePro
+## 5. Testing with `curl` & Swagger UI
 
-Start Ollama, run `./mvnw spring-boot:run`, and test via Swagger UI (`http://localhost:8080/swagger-ui/index.html`) or `curl`:
-
-### 5.1 Ingest & Search Policies
+Ensure PostgreSQL (`orderdesk`) and Ollama (`qwen2.5:3b`, `nomic-embed-text`) are running, start the app (`./mvnw spring-boot:run`), and ingest the policies first if your vector store is empty:
 
 ```bash
-# 1. Load all 4 policy files (16 sections / chunks) into public.vector_store
+# 1. Ingest policy files (16 sections)
 curl -X POST http://localhost:8080/api/v1/ingest/policy
 
-# 2. Semantic search without exact keywords
-curl -G "http://localhost:8080/api/v1/policy/search" \
-  --data-urlencode "q=How many days do I have to send back a jacket?" \
-  --data-urlencode "top=3"
+# 2. Baseline without RAG (hallucinates "30 days")
+curl -G "http://localhost:8080/api/v1/chat/ask" \
+  --data-urlencode "question=How many days do I have to return a jacket?"
 
-# 3. Metadata filter search (compiled to PostgreSQL JSONPath)
-curl -G "http://localhost:8080/api/v1/policy/search" \
-  --data-urlencode "q=How long does it take?" \
-  --data-urlencode "topic=warranty"
+# 3. Simple RAG with QuestionAnswerAdvisor (returns "10 days" + sources)
+curl -G "http://localhost:8080/api/v1/rag-advisors/rag/qa" \
+  --data-urlencode "question=How many days do I have to return a jacket?"
+
+# 4. Modular RAG with RetrievalAugmentationAdvisor (rewrites chatty queries)
+curl -G "http://localhost:8080/api/v1/rag-advisors/rag/ra" \
+  --data-urlencode "question=Hi! I bought a jacket last Monday but the size is wrong and the colour is ugly. How long do I have?"
+
+# 5. Out-of-scope query (threshold=0.5 drops all chunks -> empty sources[])
+curl -G "http://localhost:8080/api/v1/rag-advisors/rag/ra" \
+  --data-urlencode "question=Do you sell pizza?"
 ```
 
-### 5.2 Generated SQL (`JdbcTemplate` DEBUG logs)
-
-- **Delete before re-ingest (`PolicyIngestionService`):**
-  ```sql
-  DELETE FROM public.vector_store WHERE metadata::jsonb @@ '$."topic" == "returns"'::jsonpath
-  ```
-- **Similarity search with metadata filter (`PolicySearchController`):**
-  ```sql
-  SELECT *, embedding <=> ? AS distance
-  FROM public.vector_store
-  WHERE embedding <=> ? < ?
-    AND metadata::jsonb @@ '$."topic" == "warranty"'::jsonpath
-  ORDER BY distance
-  LIMIT ?
-  ```
-  - Parameter 3 is `1 - similarityThreshold` (maximum allowed cosine distance).
-
-### 5.3 Inspecting `vector_store` in `psql` & TablePro
-
-In **TablePro** (connected to `localhost:5432`, DB `orderdesk`, user `orderdesk`) or via `psql`:
-
-```bash
-PGPASSWORD=orderdesk psql -h localhost -U orderdesk -d orderdesk -c '\d vector_store'
-```
-
-Schema created by Spring AI:
-- `id` (`uuid` primary key, `uuid_generate_v4()`)
-- `content` (`text`)
-- `metadata` (`json`)
-- `embedding` (`vector(768)`)
-- Index: `"spring_ai_vector_index" hnsw (embedding vector_cosine_ops)`
-
-Quick query in TablePro / `psql`:
-```sql
-SELECT id, left(content, 50) AS content, metadata->>'topic' AS topic
-FROM public.vector_store
-LIMIT 10;
-```
+### Prompt Templates Built by Each Advisor
+- **`QuestionAnswerAdvisor` default template** appends retrieved documents to the user message via `{question_answer_context}` wrapped in `---------------------` lines and instructs the model not to use prior knowledge.
+- **`ContextualQueryAugmenter` default template** formats `{context}` and `{query}`, plus forbids phrases like *"Based on the context..."* (producing more concise replies). When empty (`allowEmptyContext(false)`), it substitutes: *"The user query is outside your knowledge base. Politely inform the user that you can't answer it."*
+- Both support `.promptTemplate(...)` on their builders for custom templates.
 
 ---
 
-## 6. Common Traps & Best Practices
+## 6. Session Notes & Q&A
 
-1. **PostgreSQL Not Running at Startup:** Because `initialize-schema: true` runs on boot, a stopped Postgres service fails startup with `PSQLException: Connection to localhost:5432 refused`. Start it with `brew services start postgresql@18`.
-2. **Dimension Mismatch (`expected 1024 dimensions, not 768`):** `spring.ai.vectorstore.pgvector.dimensions` and the database column `vector(n)` must match the embedding model (`768` for `nomic-embed-text`). Changing models requires recreating/migrating the table and re-ingesting documents.
-3. **2000-Dimension Limit on HNSW/IVFFlat Indexes:** Models returning >2000 dimensions (e.g., `text-embedding-3-large` at `3072`) fail index creation (`column cannot have more than 2000 dimensions for hnsw index`). Use a model ≤2000 dimensions, request truncated dimensions if supported, or set `index-type: NONE`.
-4. **Homebrew `pgvector` Bottle Version:** `brew install pgvector` ships pre-built for `postgresql@18` / `postgresql@19`; older versions like `postgresql@16`/`17` cause `ERROR: extension "vector" is not available` unless compiled from source against that version's `pg_config`.
-5. **Shared `DataSource`:** `PgVectorStore` uses Spring Boot's primary `DataSource`, so any other JPA/JDBC tables also point at `orderdesk` unless you configure a separate `DataSource`/`JdbcTemplate`.
+### Q: How to safely extract nested getters (`chatClientResponse.chatResponse().getResult().getOutput().getText()`) with a default instead of `NullPointerException`?
+
+`Objects.requireNonNull(...)` throws eagerly on `null`, and `Objects.requireNonNullElse(...)` only guards a single final value—not intermediate calls. Use an **`Optional` chain** (as implemented in [`RagController.RagAnswer.getAnswer`](src/main/java/com/maahi/com/orderdesk/controller/RagController.java#L83-L90)):
+
+```java
+String answer = Optional.ofNullable(chatClientResponse)
+        .map(ChatClientResponse::chatResponse)
+        .map(ChatResponse::getResult)
+        .map(Generation::getOutput)
+        .map(AbstractMessage::getText)
+        .orElse("No answer available");
+```
+Add `.filter(s -> !s.isBlank())` before `.orElse(...)` if blank responses should also fall back to the default.
 
 ---
 
-## 7. References
+### Q: How to safely cast `chatClientResponse.context().get(QuestionAnswerAdvisor.RETRIEVED_DOCUMENTS)` to `List<Document>` without unchecked warnings?
 
-- [HowToDoInJava: Spring AI PgVector Store Example: PostgreSQL Vector Search](https://howtodoinjava.com/spring-ai/spring-ai-pgvectorstore-example/)
-- [Spring AI Reference: PGvector](https://docs.spring.io/spring-ai/reference/api/vectordbs/pgvector.html)
-- [pgvector on GitHub](https://github.com/pgvector/pgvector)
-- [pgvector Docker Images](https://hub.docker.com/r/pgvector/pgvector)
+Because `context()` is `Map<String, Object>` and Java erases generic types at runtime (`instanceof List<Document>` is illegal), check `instanceof List<?>` and cast each element with `Document.class::cast` (implemented in [`RagController.extractDocuments`](src/main/java/com/maahi/com/orderdesk/controller/RagController.java#L93-L104)):
+
+```java
+private static List<Document> extractDocuments(ChatClientResponse response, String contextKey) {
+    if (Optional.ofNullable(response)
+                    .map(ChatClientResponse::context)
+                    .orElseGet(Map::of)
+                    .get(contextKey)
+            instanceof List<?> rawList)
+        return rawList.stream()
+                .filter(Document.class::isInstance)
+                .map(Document.class::cast)
+                .toList();
+    return List.of();
+}
+```
+This eliminates `@SuppressWarnings("unchecked")`, `NullPointerException`, and `ClassCastException`.
+
+---
+
+### Q: How can I see the exact augmented prompt built by `QuestionAnswerAdvisor` / `RetrievalAugmentationAdvisor`?
+
+In the HowToDoInJava article ("Step 4"), the templates shown are Spring AI's built-in defaults from source/docs (`QuestionAnswerAdvisor.DEFAULT_USER_TEXT_ADVISE` and `ContextualQueryAugmenter.DEFAULT_PROMPT_TEMPLATE`). To inspect the live prompt in `OrderDesk`:
+1. **Use `SimpleLoggerAdvisor` (easiest):** Pass `new SimpleLoggerAdvisor()` *after* your RAG advisor (with `logging.level.org.springframework.ai.chat.client.advisor: DEBUG` already set in [`application.yaml`](src/main/resources/application.yaml#L38-L40)):
+   ```java
+   supportClient.prompt()
+           .advisors(questionAnswerAdvisor, new SimpleLoggerAdvisor())
+           .user(question)
+           .call()
+           .chatClientResponse();
+   ```
+2. **HTTP Wire Logs:** Enable `logging.level.org.springframework.web.client: DEBUG` to see the JSON sent to Ollama (`POST /api/chat`).
+3. **IDE Debugger:** Set a breakpoint in `QuestionAnswerAdvisor.before(...)` or `ContextualQueryAugmenter.augment(...)`.
+
+---
+
+### Q: What does `ObjectProvider<ObservationRegistry>` observability mean in [`SimpleVectorStoreConfig`](src/main/java/com/maahi/com/orderdesk/ai/vectorstore/SimpleVectorStoreConfig.java#L20-L23)?
+
+- **`ObservationRegistry`** is Micrometer's unified API in Spring Boot for **metrics** (latency timers, request counts) and **distributed tracing** (OpenTelemetry/Zipkin spans) around vector store operations (`add`, `delete`, `similaritySearch`).
+- **`observationRegistry.getIfUnique(() -> ObservationRegistry.NOOP)`** lets the app use the real registry automatically when `spring-boot-starter-actuator` / tracing is present, and safely fall back to a zero-overhead no-op registry (`NOOP`) when Actuator is absent. *(When `spring.ai.vectorstore.type: pgvector`, Spring AI's `PgVectorStore` auto-configuration wires `ObjectProvider<ObservationRegistry>` automatically.)*
+
+---
+
+### Q: When using `pgvector`, where is observability stored in PostgreSQL?
+
+**It isn't stored in PostgreSQL at all.** PostgreSQL (`public.vector_store`) only stores your document rows (`id`, `content`, `metadata`, `embedding`).
+
+Observability (`ObservationRegistry`) lives inside **Micrometer in the Spring Boot application** and goes wherever you configure it:
+- **No Actuator / tracing dependencies (current `orderdesk` setup):** Uses `ObservationRegistry.NOOP` — nothing is stored anywhere.
+- **With `spring-boot-starter-actuator` (+ optional Prometheus):** Metrics (`gen_ai.*`, `spring.ai.vectorstore.*` timers/counters) are kept in **JVM memory** and exposed over HTTP at `/actuator/metrics` or `/actuator/prometheus`.
+- **With Micrometer Tracing (OpenTelemetry / Zipkin / Grafana Tempo):** Trace spans are shipped out-of-process to your tracing backend, never written to `pgvector` tables.
+
+---
+
+## 7. Common Traps & Best Practices
+
+1. **`similarityThreshold` Too High Drops Valid Policies:** Setting threshold to `0.7` drops `"Return window"` (which scored `0.667` for *"How many days do I have to send back a jacket?"*). Tune thresholds using real customer wording via `/api/v1/policy/search`.
+2. **LLM Hallucinations / Instruction Drift:** System instructions (*"answer only from context"*) are guidance, not a hard boundary. Returning `sources` alongside `answer` lets users and reviewers verify claims.
+3. **Extra Latency from `RewriteQueryTransformer`:** Query rewriting runs an extra `ChatModel` call on every request before retrieval—keep it when evaluation shows better retrieval on noisy/chatty queries.
+4. **Per-Request `.advisors(...)` vs. `defaultAdvisors(...)`:** Adding RAG via `.defaultAdvisors(...)` on `ChatClient.Builder` triggers vector search on *every* prompt (including greetings). Attach RAG advisors per request on policy/QA endpoints.
+5. **Filtering Per Request:** Pass `QuestionAnswerAdvisor.FILTER_EXPRESSION` via `.advisors(a -> a.param(...))` or configure `filterExpression(...)` on `VectorStoreDocumentRetriever`.
+6. **RAG + Memory & Streaming:** Combine RAG advisors with `MessageChatMemoryAdvisor` (plus `CompressionQueryTransformer` for follow-up questions) and `.stream()` (retrieval runs before the first token arrives).
+
+---
+
+## 8. References
+
+- [HowToDoInJava: Spring AI RAG Advisors: QuestionAnswer and Modular RAG](https://howtodoinjava.com/spring-ai/spring-ai-rag-advisors/)
+- [Spring AI Reference: Retrieval Augmented Generation](https://docs.spring.io/spring-ai/reference/api/retrieval-augmented-generation.html)
+- [Spring AI Reference: Advisors API](https://docs.spring.io/spring-ai/reference/api/advisors.html)
+- [HowToDoInJava: RAG Explained for Java Developers](https://howtodoinjava.com/ai/rag-explained-java-developers/)
