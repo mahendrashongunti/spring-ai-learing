@@ -1,0 +1,46 @@
+spring:
+  application:
+    name: knowledge-base-starter
+  main:
+    web-application-type: none
+  ai:
+    ollama:
+      base-url: http://localhost:11434
+      ## Embedding model for RAG (ollama pull nomic-embed-text)
+      embedding:
+        options:
+          model: nomic-embed-text
+      chat:
+        options:
+          model: qwen2.5:3b
+          temperature: 0.2
+    chat:
+      retry:
+        max-attempts: 1
+    vectorstore:
+      type: pgvector
+      pgvector:
+        initialize-schema: true
+        dimensions: 768
+        distance-type: COSINE_DISTANCE
+        index-type: HNSW
+  datasource:
+    url: jdbc:postgresql://localhost:5432/orderdesk
+    username: orderdesk
+    password: orderdesk
+
+logging:
+  level:
+    org:
+      springframework:
+        jdbc:
+          core:
+            JdbcTemplate: DEBUG
+        ai:
+          chat:
+            client:
+              advisor: DEBUG
+
+app:
+  team: engineering
+  question: How do I restore VPN access after replacing my laptop?
