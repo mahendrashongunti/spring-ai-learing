@@ -15,6 +15,7 @@ This repository (`spring-ai-learning`) maintains standalone, snapshot copies of 
   9. `spring-ai-vector-store-guide/` — Spring AI VectorStore: SimpleVectorStore and ChromaDB.
   10. `spring-ai-pgvectorstore-guide/` — Spring AI PgVectorStore: PostgreSQL Vector Search.
   11. `spring-ai-rag-advisors-guide/` — Spring AI RAG Advisors: QuestionAnswerAdvisor & RetrievalAugmentationAdvisor.
+  12. `spring-ai-knowledge-assistant-guide/` — Building a Knowledge Assistant with Spring AI (`knowledge-base-starter`, tests pending).
 
 ## Tutorial Session Lifecycle (For All AI Agents)
 

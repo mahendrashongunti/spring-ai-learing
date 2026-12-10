@@ -51,3 +51,4 @@ This feature set lets you implement common use cases, such as *"Q&A over your do
 9. [Spring AI Vector Store: SimpleVectorStore and ChromaDB](./spring-ai-vector-store-guide/readme.md)
 10. [Spring AI PgVectorStore: PostgreSQL Vector Search](./spring-ai-pgvectorstore-guide/readme.md)
 11. [Spring AI RAG Advisors: QuestionAnswerAdvisor & RetrievalAugmentationAdvisor](./spring-ai-rag-advisors-guide/readme.md)
+12. [Building a Knowledge Assistant with Spring AI (`knowledge-base-starter` — Tests Pending)](./spring-ai-knowledge-assistant-guide/readme.md)
