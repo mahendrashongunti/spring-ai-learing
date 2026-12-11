@@ -15,6 +15,7 @@
   - `../spring-ai-pgvectorstore-guide/`
   - `../spring-ai-rag-advisors-guide/`
   - `../spring-ai-knowledge-assistant-guide/`
+  - `../spring-ai-tool-calling-guide/`
 - When referencing prerequisite/base setup from an earlier tutorial, link to its archived directory (e.g., `../getting-started-withs-spring-ai-ollama-app/readme.md`).
 
 ---

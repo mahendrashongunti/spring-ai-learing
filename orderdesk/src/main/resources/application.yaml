@@ -26,6 +26,10 @@ spring:
     url: jdbc:postgresql://localhost:5432/orderdesk
     username: orderdesk
     password: orderdesk
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
 
 logging:
   level:
