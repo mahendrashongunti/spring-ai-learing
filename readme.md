@@ -53,3 +53,4 @@ This feature set lets you implement common use cases, such as *"Q&A over your do
 11. [Spring AI RAG Advisors: QuestionAnswerAdvisor & RetrievalAugmentationAdvisor](./spring-ai-rag-advisors-guide/readme.md)
 12. [Building a Knowledge Assistant with Spring AI (`knowledge-base-starter` — Tests Pending)](./spring-ai-knowledge-assistant-guide/readme.md)
 13. [Spring AI Tool Calling: Let the Model Call Java Methods (`@Tool`)](./spring-ai-tool-calling-guide/readme.md)
+14. [Connect Spring AI to Existing REST APIs and Services (Reference Notes)](./spring-ai-existing-rest-apis-guide/readme.md)

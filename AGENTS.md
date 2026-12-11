@@ -17,6 +17,7 @@ This repository (`spring-ai-learning`) maintains standalone, snapshot copies of 
   11. `spring-ai-rag-advisors-guide/` — Spring AI RAG Advisors: QuestionAnswerAdvisor & RetrievalAugmentationAdvisor.
   12. `spring-ai-knowledge-assistant-guide/` — Building a Knowledge Assistant with Spring AI (`knowledge-base-starter`, tests pending).
   13. `spring-ai-tool-calling-guide/` — Spring AI Tool Calling: Let the Model Call Java Methods (`@Tool`).
+  14. `spring-ai-existing-rest-apis-guide/` — Connect Spring AI to Existing REST APIs and Services (reference notes only).
 
 ## Tutorial Session Lifecycle (For All AI Agents)
 
